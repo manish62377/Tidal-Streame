@@ -3,221 +3,180 @@ const cors = require('cors');
 const { Readable } = require('stream');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
-const FRONTEND_URL = 'https://tidal.odskyler.com';
-const TIDAL_API = 'https://api.tidal.com/v1';
-
-// आपके Network टैब से मिला Authorization हेडर (ज़रूरत पड़ने पर Environment Variable से भी override हो सकता है)
-const DEFAULT_TIDAL_AUTH =
-  process.env.TIDAL_BEARER_TOKEN ||
-  'Bearer eyJraWQiOiJ2OU1GbFhqWSIsImFsZyI6IkVTMjU2In0.eyJ0eXBlIjoibzJfYWNjZXNzIiwic2NvcGUiOiIiLCJnVmVyIjowLCJzVmVyIjowLCJjaWQiOjEzNTU3LCJhdCI6IklOVEVSTkFMIiwiZXhwIjoxNzk3NTA5MjE5LCJpc3MiOiJodHRwczovL2F1dGgudGlkYWwuY29tL3YxIn0.lRxiyRZahCB-EhtP-JNcJkuButqDH6J-Vj4QfuNyJAwkrviRLVPKLX5JOeteNWf2h28Gm04ApOqY593OMJRjVw';
+const PORT = process.env.PORT || 10000;
 
 app.use(cors());
+app.use(express.json());
 
-function detectRealAudioFormat(rawContentType, url = '', fallbackCodec = '', audioQuality = '') {
-  const ct = String(rawContentType || '').toLowerCase();
-  const u = String(url || '').toLowerCase();
-  const codec = String(fallbackCodec || '').toLowerCase();
-  const qual = String(audioQuality || '').toLowerCase();
+// 1. हर आने वाली रिक्वेस्ट को Render Logs में दिखाने के लिए (Request Logger)
+app.use((req, res, next) => {
+  console.log(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl}`);
+  next();
+});
 
-  if (ct && !ct.includes('octet-stream')) {
-    if (ct.includes('flac')) return { format: 'FLAC', mimeType: 'audio/flac' };
-    if (ct.includes('mp4') || ct.includes('m4a') || ct.includes('aac')) {
-      return { format: ct.includes('aac') ? 'AAC' : 'M4A', mimeType: 'audio/mp4' };
-    }
-    if (ct.includes('mpeg') || ct.includes('mp3')) return { format: 'MP3', mimeType: 'audio/mpeg' };
-    if (ct.includes('opus')) return { format: 'OPUS', mimeType: 'audio/ogg' };
-    if (ct.includes('ogg')) return { format: 'OGG', mimeType: 'audio/ogg' };
-    if (ct.includes('wav')) return { format: 'WAV', mimeType: 'audio/wav' };
-  }
-
-  if (u.includes('.flac') || codec.includes('flac')) return { format: 'FLAC', mimeType: 'audio/flac' };
-  if (u.includes('.m4s') || u.includes('.mp4') || u.includes('.m4a') || codec.includes('mp4a')) {
-    return { format: 'M4A', mimeType: 'audio/mp4' };
-  }
-  if (u.includes('.mp3') || codec.includes('mp3')) return { format: 'MP3', mimeType: 'audio/mpeg' };
-  if (u.includes('.opus') || codec.includes('opus')) return { format: 'OPUS', mimeType: 'audio/ogg' };
-  if (u.includes('.aac') || codec.includes('aac')) return { format: 'AAC', mimeType: 'audio/aac' };
-  if (qual.includes('lossless') || qual.includes('hires')) {
-    return { format: 'FLAC', mimeType: 'audio/flac' };
-  }
-
-  return { format: 'M4A', mimeType: 'audio/mp4' };
-}
-
-function calculateRealBitrateKbps(itemOrMeta, contentLengthBytes, durationSec) {
-  const apiBitrate = Number(
-    itemOrMeta?.bitrate ||
-      itemOrMeta?.bitrateKbps ||
-      itemOrMeta?.audioBitrate ||
-      (itemOrMeta?.bps ? itemOrMeta.bps / 1000 : 0)
-  );
-  if (apiBitrate > 0) {
-    return Math.round(apiBitrate > 10000 ? apiBitrate / 1000 : apiBitrate);
-  }
-  if (contentLengthBytes > 0 && durationSec > 0) {
-    return Math.round((contentLengthBytes * 8) / (durationSec * 1000));
-  }
-  return 0;
-}
-
-function buildCoverUrl(coverId) {
-  if (!coverId || typeof coverId !== 'string') return undefined;
-  const slug = coverId.replace(/-/g, '/');
-  return `https://resources.tidal.com/images/${slug}/640x640.jpg`;
-}
-
+// 2. होम और डिबग चेक (यह देखने के लिए कि सर्वर लाइव है)
 app.get('/', (req, res) => {
   res.json({
-    status: 'ok',
-    service: 'tidal-dash-bridge',
-    frontend: FRONTEND_URL,
-    api: TIDAL_API
+    status: "Live",
+    message: "Tidal Stream Server सही से चल रहा है।",
+    endpoints: {
+      search: "/search?q=गाने_का_नाम",
+      stream_proxy: "/stream?url=असली_ऑडियो_लिंक",
+      debug: "/debug"
+    }
   });
 });
 
-// 1. Search Endpoint (असली api.tidal.com/v1/search/tracks से डेटा लेकर)
-app.get('/search', async (req, res) => {
-  const q = String(req.query.q || '').trim();
-  const countryCode = String(req.query.countryCode || 'US').trim() || 'US';
-  if (!q) return res.json([]);
-
-  try {
-    const searchUrl = `${TIDAL_API}/search/tracks?query=${encodeURIComponent(q)}&limit=25&offset=0&countryCode=${encodeURIComponent(countryCode)}`;
-    const response = await fetch(searchUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0',
-        'Authorization': DEFAULT_TIDAL_AUTH,
-        'Referer': `${FRONTEND_URL}/`
-      }
-    });
-
-    if (!response.ok) return res.json([]);
-
-    const data = await response.json();
-    const list = Array.isArray(data?.items)
-      ? data.items
-      : Array.isArray(data)
-        ? data
-        : [];
-
-    const results = list.slice(0, 25).map((item) => {
-      const durationSec = Number(item.duration || (item.durationMs ? item.durationMs / 1000 : 0));
-      const detected = detectRealAudioFormat(
-        item.mimeType || item.contentType,
-        item.url || item.streamUrl,
-        item.codec || item.format,
-        item.audioQuality
-      );
-      const bitrateKbps = calculateRealBitrateKbps(item, Number(item.fileSize || 0), durationSec);
-      const artistsList = Array.isArray(item.artists) && item.artists.length > 0
-        ? item.artists.map((a) => (typeof a === 'string' ? a : a?.name)).filter(Boolean)
-        : item.artist?.name
-          ? [item.artist.name]
-          : ['Unknown Artist'];
-
-      return {
-        id: String(item.id),
-        title: String(item.title || 'Unknown Title'),
-        artists: artistsList,
-        album: item.album?.title || undefined,
-        durationMs: Math.round(durationSec * 1000),
-        artworkUrl: buildCoverUrl(item.album?.cover),
-        audioQuality: item.audioQuality || undefined,
-        format: detected.format,
-        mimeType: detected.mimeType,
-        bitrateKbps
-      };
-    });
-
-    return res.json(results);
-  } catch (err) {
-    return res.json([]);
-  }
+app.get('/debug', (req, res) => {
+  res.json({
+    status: "OK",
+    nodeVersion: process.version,
+    uptime: process.uptime(),
+    timestamp: new Date().toISOString()
+  });
 });
 
-// 2. Stream Endpoint
-app.get('/play/:id', async (req, res) => {
-  const id = String(req.params.id || '').trim();
-  const targetUrl = String(req.query.url || '').trim();
-  const durationSec = Number(req.query.durationSec || 0);
-
+// 3. सर्च रूट (आपकी ज़रूरत के हिसाब से अगर पहले से कोई अलग API थी तो यहाँ URL बदल सकते हैं)
+app.get('/search', async (req, res) => {
   try {
-    let streamUrl = targetUrl;
-    let meta = {};
-
-    if (!streamUrl && id) {
-      const candidates = [
-        `${FRONTEND_URL}/track/?id=${encodeURIComponent(id)}&quality=LOSSLESS`,
-        `${TIDAL_API}/tracks/${encodeURIComponent(id)}/playbackinfopostpaywall?audioquality=LOSSLESS&playbackmode=STREAM&assetpresentation=FULL`
-      ];
-
-      for (const candidateUrl of candidates) {
-        const infoRes = await fetch(candidateUrl, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0',
-            'Authorization': DEFAULT_TIDAL_AUTH,
-            'Referer': `${FRONTEND_URL}/`
-          }
-        });
-        if (infoRes.ok) {
-          const parsed = await infoRes.json();
-          meta = parsed;
-          streamUrl =
-            parsed?.OriginalTrackUrl ||
-            parsed?.url ||
-            parsed?.streamUrl ||
-            parsed?.manifest ||
-            '';
-          if (streamUrl) break;
-        }
-      }
-    }
-
-    if (!streamUrl || !/^https?:\/\//i.test(streamUrl)) {
-      return res.status(404).json({
-        error: 'Direct stream URL not available from upstream',
-        id
+    const query = req.query.q;
+    if (!query) {
+      return res.status(400).json({
+        error: "Query Missing",
+        message: "सर्च करने के लिए ?q=गाने_का_नाम डालें।"
       });
     }
 
-    const headers = {
-      'User-Agent': 'Mozilla/5.0',
-      'Referer': `${FRONTEND_URL}/`
-    };
-    if (req.headers.range) headers.Range = req.headers.range;
+    // यहाँ अपना सर्च API एंडपॉइंट रखें (उदाहरण के लिए नीचे दिया है)
+    const searchUrl = `https://tidal.401658.xyz/search/?s=${encodeURIComponent(query)}`;
 
-    const upstreamRes = await fetch(streamUrl, { headers });
-    if (!upstreamRes.ok && upstreamRes.status !== 206) {
-      return res.status(upstreamRes.status).send('Upstream stream error');
+    const response = await fetch(searchUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0'
+      }
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => 'No details');
+      return res.status(response.status).json({
+        error: "Search API Error",
+        step: "Upstream Search Fetch",
+        status: response.status,
+        statusText: response.statusText,
+        targetUrl: searchUrl,
+        details: errorText.slice(0, 500)
+      });
     }
 
-    const rawType = upstreamRes.headers.get('content-type');
-    const contentLength = Number(upstreamRes.headers.get('content-length') || 0);
-    const detected = detectRealAudioFormat(
-      rawType,
-      streamUrl,
-      meta?.codec || meta?.audioQuality,
-      meta?.audioQuality
-    );
-    const realBitrateKbps = calculateRealBitrateKbps(meta, contentLength, durationSec);
+    const data = await response.json();
+    res.json(data);
 
-    res.status(upstreamRes.status);
-    res.set('Content-Type', detected.mimeType);
-    res.set('X-Audio-Format', detected.format);
-    if (realBitrateKbps > 0) {
-      res.set('X-Audio-Bitrate-Kbps', String(realBitrateKbps));
-    }
-    res.set('Accept-Ranges', 'bytes');
-    if (contentLength > 0) res.set('Content-Length', String(contentLength));
-    if (upstreamRes.headers.get('content-range')) {
-      res.set('Content-Range', upstreamRes.headers.get('content-range'));
-    }
-
-    Readable.fromWeb(upstreamRes.body).pipe(res);
   } catch (err) {
-    res.status(500).send('Proxy stream error');
+    console.error('Search Error:', err);
+    res.status(500).json({
+      error: "Search Route Crash",
+      message: err.message,
+      cause: err.cause ? String(err.cause) : null,
+      stack: err.stack
+    });
   }
 });
 
-app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+// 4. प्रॉक्सी स्ट्रीम रूट (पूरा एरर पकड़ने के साथ)
+app.get('/stream', async (req, res) => {
+  try {
+    const targetUrl = req.query.url;
+
+    if (!targetUrl) {
+      return res.status(400).json({
+        error: "URL Missing",
+        message: "स्ट्रीम के लिए ?url=असली_लिंक देना ज़रूरी है।"
+      });
+    }
+
+    const fetchHeaders = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+    };
+
+    if (req.headers.range) {
+      fetchHeaders['Range'] = req.headers.range;
+    }
+
+    const response = await fetch(targetUrl, { headers: fetchHeaders });
+
+    // अगर ऑडियो लिंक से 200 या 206 नहीं मिला तो असली एरर स्क्रीन पर दिखाएं
+    if (!response.ok) {
+      const errorBody = await response.text().catch(() => 'Could not read error body');
+      return res.status(response.status).json({
+        error: "Proxy Stream Error (Upstream Failed)",
+        step: "Fetching Audio URL",
+        status: response.status,
+        statusText: response.statusText,
+        targetUrl: targetUrl,
+        upstreamResponse: errorBody.slice(0, 500)
+      });
+    }
+
+    // हेडर्स आगे भेजें
+    res.status(response.status);
+    response.headers.forEach((value, key) => {
+      const lowerKey = key.toLowerCase();
+      if (lowerKey !== 'content-encoding' && lowerKey !== 'transfer-encoding') {
+        res.setHeader(key, value);
+      }
+    });
+
+    if (!response.body) {
+      return res.status(500).json({
+        error: "Proxy Stream Error (Empty Body)",
+        message: "सामने वाले सर्वर से कोई ऑडियो डेटा नहीं मिला।"
+      });
+    }
+
+    // Node.js 18+ में Web Stream को पाइप करने का सही तरीका
+    const nodeStream = Readable.fromWeb(response.body);
+
+    nodeStream.on('error', (streamErr) => {
+      console.error('Stream Pipe Error:', streamErr);
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: "Proxy Stream Error (During Streaming)",
+          step: "Node Stream Pipe",
+          message: streamErr.message,
+          stack: streamErr.stack
+        });
+      } else {
+        res.end();
+      }
+    });
+
+    nodeStream.pipe(res);
+
+  } catch (err) {
+    console.error('Proxy Catch Error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: "Proxy Stream Error (Server Catch)",
+        step: "Main Try-Catch Block",
+        message: err.message,
+        cause: err.cause ? String(err.cause) : null,
+        stack: err.stack
+      });
+    } else {
+      res.end();
+    }
+  }
+});
+
+// 5. अगर कोई गलत रूट खोला जाए तो साफ़ 404 एरर दिखे
+app.use((req, res) => {
+  res.status(404).json({
+    error: "Route Not Found",
+    message: `आपने गलत पता खोला है: ${req.originalUrl}`,
+    availableRoutes: ["/", "/debug", "/search?q=...", "/stream?url=..."]
+  });
+});
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Server running on port ${PORT}`);
+});
