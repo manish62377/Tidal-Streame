@@ -6,13 +6,54 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const FRONTEND_URL = 'https://tidal.odskyler.com';
 const TIDAL_API = 'https://api.tidal.com/v1';
+const PROXY_HOST = 'https://hifi.odskyler.com';
 
-// आपके Network टैब से मिला Authorization हेडर (ज़रूरत पड़ने पर Environment Variable से भी override हो सकता है)
+// आपके Network टैब से मिला Authorization हेडर (Search और fallback के लिए)
 const DEFAULT_TIDAL_AUTH =
   process.env.TIDAL_BEARER_TOKEN ||
   'Bearer eyJraWQiOiJ2OU1GbFhqWSIsImFsZyI6IkVTMjU2In0.eyJ0eXBlIjoibzJfYWNjZXNzIiwic2NvcGUiOiIiLCJnVmVyIjowLCJzVmVyIjowLCJjaWQiOjEzNTU3LCJhdCI6IklOVEVSTkFMIiwiZXhwIjoxNzk3NTA5MjE5LCJpc3MiOiJodHRwczovL2F1dGgudGlkYWwuY29tL3YxIn0.lRxiyRZahCB-EhtP-JNcJkuButqDH6J-Vj4QfuNyJAwkrviRLVPKLX5JOeteNWf2h28Gm04ApOqY593OMJRjVw';
 
+// इन-मेमोरी ऑटो-टोकन स्टोर (hifi.odskyler.com के लिए)
+let activeProxyToken = process.env.HIFI_BEARER_TOKEN || null;
+let proxyTokenExpiresAt = activeProxyToken ? Date.now() + 55 * 60 * 1000 : 0;
+
 app.use(cors());
+
+// hifi.odskyler.com/token से ताज़ा टोकन फेच/रिफ्रेश करने का फंक्शन
+async function getAutoToken(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && activeProxyToken && now < proxyTokenExpiresAt - 60000) {
+    return activeProxyToken;
+  }
+
+  try {
+    const tokenRes = await fetch(`${PROXY_HOST}/token`, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0',
+        'Referer': `${FRONTEND_URL}/`
+      }
+    });
+
+    if (!tokenRes.ok) return null;
+
+    const tokenData = await tokenRes.json();
+    const fetchedToken =
+      tokenData?.access_token ||
+      tokenData?.token ||
+      tokenData?.data?.token ||
+      tokenData?.data?.access_token ||
+      null;
+
+    if (fetchedToken) {
+      activeProxyToken = String(fetchedToken).replace(/^Bearer\s+/i, '').trim();
+      proxyTokenExpiresAt = Date.now() + 55 * 60 * 1000;
+      return activeProxyToken;
+    }
+  } catch (err) {
+    console.error('Token fetch error:', err);
+  }
+  return null;
+}
 
 function detectRealAudioFormat(rawContentType, url = '', fallbackCodec = '', audioQuality = '') {
   const ct = String(rawContentType || '').toLowerCase();
@@ -163,7 +204,8 @@ app.get('/', (req, res) => {
     status: 'ok',
     service: 'tidal-dash-bridge',
     frontend: FRONTEND_URL,
-    api: TIDAL_API
+    api: TIDAL_API,
+    proxy: PROXY_HOST
   });
 });
 
@@ -227,7 +269,7 @@ app.get('/search', async (req, res) => {
   }
 });
 
-// 2. Stream Endpoint (Force HI_RES_LOSSLESS -> fallback LOSSLESS + DASH segment combining)
+// 2. Stream Endpoint (Auto-Token hifi.odskyler.com/manifests -> fallback api.tidal.com + DASH combining)
 app.get('/play/:id', async (req, res) => {
   const id = String(req.params.id || '').trim();
   const targetUrl = String(req.query.url || '').trim();
@@ -240,43 +282,117 @@ app.get('/play/:id', async (req, res) => {
 
     if (!streamInfo && id) {
       const qualities = ['HI_RES_LOSSLESS', 'LOSSLESS'];
-      const candidates = [];
 
+      // Step 1: Pehle hifi.odskyler.com/manifests try karein (Auto-Token ke saath)
+      let proxyToken = await getAutoToken();
       for (const q of qualities) {
-        candidates.push(`${TIDAL_API}/tracks/${encodeURIComponent(id)}/playbackinfopostpaywall?audioquality=${q}&playbackmode=STREAM&assetpresentation=FULL`);
-        candidates.push(`${FRONTEND_URL}/track/?id=${encodeURIComponent(id)}&quality=${q}`);
-      }
+        if (!proxyToken) {
+          debugLog.push({ url: `${PROXY_HOST}/token`, error: 'Auto token unavailable' });
+          break;
+        }
 
-      for (const candidateUrl of candidates) {
+        const proxyManifestUrl = `${PROXY_HOST}/manifests?id=${encodeURIComponent(id)}&quality=${q}`;
         try {
-          const infoRes = await fetch(candidateUrl, {
+          let mRes = await fetch(proxyManifestUrl, {
             headers: {
               'User-Agent': 'Mozilla/5.0',
-              'Authorization': DEFAULT_TIDAL_AUTH,
+              'Authorization': `Bearer ${proxyToken}`,
               'Referer': `${FRONTEND_URL}/`
             }
           });
 
-          if (!infoRes.ok) {
-            debugLog.push({ url: candidateUrl, status: infoRes.status });
+          // Agar token expire ho gaya ho (401), to ek baar force refresh karke retry karein
+          if (mRes.status === 401) {
+            proxyToken = await getAutoToken(true);
+            if (proxyToken) {
+              mRes = await fetch(proxyManifestUrl, {
+                headers: {
+                  'User-Agent': 'Mozilla/5.0',
+                  'Authorization': `Bearer ${proxyToken}`,
+                  'Referer': `${FRONTEND_URL}/`
+                }
+              });
+            }
+          }
+
+          if (!mRes.ok) {
+            debugLog.push({ url: proxyManifestUrl, status: mRes.status });
             continue;
           }
 
-          const parsed = await infoRes.json();
-          const extracted = extractStreamInfo(parsed);
-          if (extracted) {
-            meta = { ...parsed, codec: extracted.codec || parsed?.codec };
-            streamInfo = extracted;
-            break;
-          } else {
-            debugLog.push({
-              url: candidateUrl,
-              status: infoRes.status,
-              error: 'No direct URL or supported manifest'
+          const manifestJson = await mRes.json();
+          const mpdUri = manifestJson?.data?.attributes?.uri;
+          const formats = manifestJson?.data?.attributes?.formats;
+
+          if (mpdUri && /^https?:\/\//i.test(mpdUri)) {
+            const mpdRes = await fetch(mpdUri, {
+              headers: { 'User-Agent': 'Mozilla/5.0' }
             });
+
+            if (!mpdRes.ok) {
+              debugLog.push({ url: mpdUri, status: mpdRes.status, error: 'MPD download failed' });
+              continue;
+            }
+
+            const mpdText = await mpdRes.text();
+            const dashInfo = parseDashMpd(mpdText);
+            if (dashInfo && dashInfo.segmentUrls.length > 0) {
+              meta = {
+                audioQuality: q,
+                codec: dashInfo.codec || (Array.isArray(formats) ? formats[0] : '')
+              };
+              streamInfo = dashInfo;
+              break;
+            } else {
+              debugLog.push({ url: mpdUri, error: 'Failed to parse MPD XML' });
+            }
+          } else {
+            debugLog.push({ url: proxyManifestUrl, error: 'No data.attributes.uri in response' });
           }
         } catch (e) {
-          debugLog.push({ url: candidateUrl, error: String(e?.message || e) });
+          debugLog.push({ url: proxyManifestUrl, error: String(e?.message || e) });
+        }
+      }
+
+      // Step 2: Fallback -> aapke purane candidates
+      if (!streamInfo) {
+        const candidates = [];
+        for (const q of qualities) {
+          candidates.push(`${TIDAL_API}/tracks/${encodeURIComponent(id)}/playbackinfopostpaywall?audioquality=${q}&playbackmode=STREAM&assetpresentation=FULL`);
+          candidates.push(`${FRONTEND_URL}/track/?id=${encodeURIComponent(id)}&quality=${q}`);
+        }
+
+        for (const candidateUrl of candidates) {
+          try {
+            const infoRes = await fetch(candidateUrl, {
+              headers: {
+                'User-Agent': 'Mozilla/5.0',
+                'Authorization': DEFAULT_TIDAL_AUTH,
+                'Referer': `${FRONTEND_URL}/`
+              }
+            });
+
+            if (!infoRes.ok) {
+              debugLog.push({ url: candidateUrl, status: infoRes.status });
+              continue;
+            }
+
+            const parsed = await infoRes.json();
+            const extracted = extractStreamInfo(parsed);
+            if (extracted) {
+              meta = { ...parsed, codec: extracted.codec || parsed?.codec };
+              streamInfo = extracted;
+              break;
+            } else {
+              debugLog.push({
+                url: candidateUrl,
+                status: infoRes.status,
+                error: 'No direct URL or supported manifest'
+              });
+            }
+          } catch (e) {
+            debugLog.push({ url: candidateUrl, error: String(e?.message || e) });
+          }
         }
       }
     }
