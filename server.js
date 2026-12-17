@@ -67,8 +67,53 @@ function buildCoverUrl(coverId) {
   return `https://resources.tidal.com/images/${slug}/640x640.jpg`;
 }
 
-// Base64 manifest ya direct URL me se asli stream URL nikalne ke liye helper
-function extractStreamUrl(parsed) {
+// Base64 DASH MPD (XML) manifest se .mp4 / .m4s segments ki list nikalne ke liye helper
+function parseDashMpd(xml) {
+  const cleanXml = xml.replace(/&amp;/g, '&');
+  const templateMatch = cleanXml.match(/<SegmentTemplate[^>]*>/i);
+  if (!templateMatch) return null;
+
+  const tag = templateMatch[0];
+  const initMatch = tag.match(/initialization="([^"]+)"/i);
+  const mediaMatch = tag.match(/media="([^"]+)"/i);
+  const startNumMatch = tag.match(/startNumber="(\d+)"/i);
+  const codecMatch = cleanXml.match(/codecs="([^"]+)"/i);
+
+  if (!initMatch || !mediaMatch) return null;
+
+  const initUrl = initMatch[1];
+  const mediaTemplate = mediaMatch[1];
+  const startNumber = startNumMatch ? parseInt(startNumMatch[1], 10) : 1;
+
+  // SegmentTimeline se total chunks calculate karna
+  let totalSegments = 0;
+  const timelineMatch = cleanXml.match(/<SegmentTimeline[^>]*>([\s\S]*?)<\/SegmentTimeline>/i);
+  if (timelineMatch) {
+    const sTags = timelineMatch[1].match(/<S\b[^>]*\/?>/gi) || [];
+    for (const sTag of sTags) {
+      const rMatch = sTag.match(/r="(-?\d+)"/i);
+      const repeat = rMatch ? parseInt(rMatch[1], 10) : 0;
+      totalSegments += repeat >= 0 ? repeat + 1 : 1;
+    }
+  }
+
+  if (totalSegments <= 0) return null;
+
+  const segmentUrls = [initUrl];
+  for (let i = 0; i < totalSegments; i++) {
+    const num = startNumber + i;
+    segmentUrls.push(mediaTemplate.replace(/\$Number\$/g, String(num)));
+  }
+
+  return {
+    type: 'dash',
+    segmentUrls,
+    codec: codecMatch ? codecMatch[1] : ''
+  };
+}
+
+// Direct URL, Base64 JSON manifest, ya Base64 DASH MPD manifest parse karne ke liye helper
+function extractStreamInfo(parsed) {
   const direct =
     parsed?.OriginalTrackUrl ||
     parsed?.url ||
@@ -76,27 +121,41 @@ function extractStreamUrl(parsed) {
     '';
 
   if (direct && /^https?:\/\//i.test(direct)) {
-    return { url: direct, codec: parsed?.codec || '' };
+    return { type: 'direct', url: direct, codec: parsed?.codec || '' };
   }
 
   if (parsed?.manifest && typeof parsed.manifest === 'string') {
     const rawManifest = parsed.manifest.trim();
     if (/^https?:\/\//i.test(rawManifest)) {
-      return { url: rawManifest, codec: parsed?.codec || '' };
+      return { type: 'direct', url: rawManifest, codec: parsed?.codec || '' };
     }
     try {
-      const decoded = Buffer.from(rawManifest, 'base64').toString('utf8');
-      const json = JSON.parse(decoded);
-      const manifestUrl = Array.isArray(json?.urls) ? json.urls[0] : '';
-      if (manifestUrl && /^https?:\/\//i.test(manifestUrl)) {
-        return { url: manifestUrl, codec: json?.codecs || parsed?.codec || '' };
+      const decoded = Buffer.from(rawManifest, 'base64').toString('utf8').trim();
+      // 1. JSON Manifest (BTS)
+      if (decoded.startsWith('{')) {
+        const json = JSON.parse(decoded);
+        const manifestUrl = Array.isArray(json?.urls) ? json.urls[0] : '';
+        if (manifestUrl && /^https?:\/\//i.test(manifestUrl)) {
+          return { type: 'direct', url: manifestUrl, codec: json?.codecs || parsed?.codec || '' };
+        }
+      }
+      // 2. XML DASH Manifest (MPD) -> chhote-chhote mp4/m4s segments
+      if (decoded.includes('<MPD') || decoded.includes('<SegmentTemplate')) {
+        const dashInfo = parseDashMpd(decoded);
+        if (dashInfo) {
+          return {
+            type: 'dash',
+            segmentUrls: dashInfo.segmentUrls,
+            codec: dashInfo.codec || parsed?.codec || ''
+          };
+        }
       }
     } catch (_) {
-      // Base64 JSON nahi hai to skip kar do
+      // Parse error par skip
     }
   }
 
-  return { url: '', codec: parsed?.codec || '' };
+  return null;
 }
 
 app.get('/', (req, res) => {
@@ -168,18 +227,18 @@ app.get('/search', async (req, res) => {
   }
 });
 
-// 2. Stream Endpoint (Force HI_RES_LOSSLESS -> fallback LOSSLESS)
+// 2. Stream Endpoint (Force HI_RES_LOSSLESS -> fallback LOSSLESS + DASH segment combining)
 app.get('/play/:id', async (req, res) => {
   const id = String(req.params.id || '').trim();
   const targetUrl = String(req.query.url || '').trim();
   const durationSec = Number(req.query.durationSec || 0);
+  const debugLog = [];
 
   try {
-    let streamUrl = targetUrl;
+    let streamInfo = targetUrl ? { type: 'direct', url: targetUrl, codec: '' } : null;
     let meta = {};
 
-    if (!streamUrl && id) {
-      // Pehle HI_RES_LOSSLESS try karega, na milne par LOSSLESS
+    if (!streamInfo && id) {
       const qualities = ['HI_RES_LOSSLESS', 'LOSSLESS'];
       const candidates = [];
 
@@ -197,35 +256,74 @@ app.get('/play/:id', async (req, res) => {
               'Referer': `${FRONTEND_URL}/`
             }
           });
-          if (!infoRes.ok) continue;
+
+          if (!infoRes.ok) {
+            debugLog.push({ url: candidateUrl, status: infoRes.status });
+            continue;
+          }
 
           const parsed = await infoRes.json();
-          const extracted = extractStreamUrl(parsed);
-          if (extracted.url) {
+          const extracted = extractStreamInfo(parsed);
+          if (extracted) {
             meta = { ...parsed, codec: extracted.codec || parsed?.codec };
-            streamUrl = extracted.url;
+            streamInfo = extracted;
             break;
+          } else {
+            debugLog.push({
+              url: candidateUrl,
+              status: infoRes.status,
+              error: 'No direct URL or supported manifest'
+            });
           }
-        } catch (_) {
-          // Agle candidate par jao
+        } catch (e) {
+          debugLog.push({ url: candidateUrl, error: String(e?.message || e) });
         }
       }
     }
 
-    if (!streamUrl || !/^https?:\/\//i.test(streamUrl)) {
+    if (!streamInfo) {
       return res.status(404).json({
         error: 'Direct stream URL not available from upstream',
-        id
+        id,
+        debug: debugLog
       });
     }
 
-    const headers = {
+    const commonHeaders = {
       'User-Agent': 'Mozilla/5.0',
       'Referer': `${FRONTEND_URL}/`
     };
-    if (req.headers.range) headers.Range = req.headers.range;
 
-    const upstreamRes = await fetch(streamUrl, { headers });
+    // Case A: DASH Segments (.mp4 / .m4s tukdon ko ek saath jodkar stream karna)
+    if (streamInfo.type === 'dash' && Array.isArray(streamInfo.segmentUrls) && streamInfo.segmentUrls.length > 0) {
+      const detected = detectRealAudioFormat(
+        '',
+        streamInfo.segmentUrls[0],
+        meta?.codec || meta?.audioQuality,
+        meta?.audioQuality
+      );
+
+      res.status(200);
+      res.set('Content-Type', detected.mimeType);
+      res.set('X-Audio-Format', detected.format);
+      if (meta?.audioQuality) {
+        res.set('X-Audio-Quality', String(meta.audioQuality));
+      }
+      res.set('X-Stream-Mode', 'DASH-Combined');
+
+      for (const segUrl of streamInfo.segmentUrls) {
+        const segRes = await fetch(segUrl, { headers: commonHeaders });
+        if (!segRes.ok) break;
+        const arrayBuf = await segRes.arrayBuffer();
+        res.write(Buffer.from(arrayBuf));
+      }
+      return res.end();
+    }
+
+    // Case B: Direct single audio URL
+    if (req.headers.range) commonHeaders.Range = req.headers.range;
+
+    const upstreamRes = await fetch(streamInfo.url, { headers: commonHeaders });
     if (!upstreamRes.ok && upstreamRes.status !== 206) {
       return res.status(upstreamRes.status).send('Upstream stream error');
     }
@@ -234,7 +332,7 @@ app.get('/play/:id', async (req, res) => {
     const contentLength = Number(upstreamRes.headers.get('content-length') || 0);
     const detected = detectRealAudioFormat(
       rawType,
-      streamUrl,
+      streamInfo.url,
       meta?.codec || meta?.audioQuality,
       meta?.audioQuality
     );
