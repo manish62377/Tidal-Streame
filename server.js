@@ -8,59 +8,66 @@ const PORT = process.env.PORT || 10000;
 app.use(cors());
 app.use(express.json());
 
-// 1. हर आने वाली रिक्वेस्ट को Render Logs में दिखाने के लिए (Request Logger)
+// आपका वेबसाइट API बेस URL
+const API_BASE = (process.env.API_BASE || 'https://tidal.odskyler.com').replace(/\/+$/, '');
+
+// 1. हर आने वाली रिक्वेस्ट को Render Logs में दिखाने के लिए
 app.use((req, res, next) => {
   console.log(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl}`);
   next();
 });
 
-// 2. होम और डिबग चेक (यह देखने के लिए कि सर्वर लाइव है)
+// 2. होम और डिबग चेक
 app.get('/', (req, res) => {
   res.json({
-    status: "Live",
-    message: "Tidal Stream Server सही से चल रहा है।",
+    status: 'Live',
+    message: 'Tidal Stream Server सही से चल रहा है।',
+    apiBase: API_BASE,
     endpoints: {
-      search: "/search?q=गाने_का_नाम",
-      stream_proxy: "/stream?url=असली_ऑडियो_लिंक",
-      debug: "/debug"
+      search: '/search?q=Chammak challo',
+      playById: '/play/SONG_ID',
+      streamProxy: '/stream?url=AUDIO_URL',
+      debug: '/debug'
     }
   });
 });
 
 app.get('/debug', (req, res) => {
   res.json({
-    status: "OK",
+    status: 'OK',
     nodeVersion: process.version,
     uptime: process.uptime(),
+    apiBase: API_BASE,
     timestamp: new Date().toISOString()
   });
 });
 
-// 3. सर्च रूट (आपकी ज़रूरत के हिसाब से अगर पहले से कोई अलग API थी तो यहाँ URL बदल सकते हैं)
+// 3. सर्च रूट
 app.get('/search', async (req, res) => {
   try {
     const query = req.query.q;
     if (!query) {
       return res.status(400).json({
-        error: "Query Missing",
-        message: "सर्च करने के लिए ?q=गाने_का_नाम डालें।"
+        error: 'Query Missing',
+        message: 'सर्च करने के लिए ?q=गाने_का_नाम डालें।'
       });
     }
 
-    // यहाँ अपना सर्च API एंडपॉइंट रखें (उदाहरण के लिए नीचे दिया है)
-    const searchUrl = `https://tidal.401658.xyz/search/?s=${encodeURIComponent(query)}`;
+    const searchUrl = `${API_BASE}/search/?s=${encodeURIComponent(query)}`;
+    console.log('Fetching search:', searchUrl);
 
     const response = await fetch(searchUrl, {
       headers: {
-        'User-Agent': 'Mozilla/5.0'
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Accept': 'application/json'
       }
     });
 
     if (!response.ok) {
-      const errorText = await response.text().catch(() => 'No details');
+      const errorText = await response.text().catch(() => 'No error body');
       return res.status(response.status).json({
-        error: "Search API Error",
-        step: "Upstream Search Fetch",
+        error: 'Search API Error',
+        step: 'Upstream Search Fetch',
         status: response.status,
         statusText: response.statusText,
         targetUrl: searchUrl,
@@ -74,7 +81,8 @@ app.get('/search', async (req, res) => {
   } catch (err) {
     console.error('Search Error:', err);
     res.status(500).json({
-      error: "Search Route Crash",
+      error: 'Search Route Crash',
+      step: 'Search Try-Catch',
       message: err.message,
       cause: err.cause ? String(err.cause) : null,
       stack: err.stack
@@ -82,15 +90,13 @@ app.get('/search', async (req, res) => {
   }
 });
 
-// 4. प्रॉक्सी स्ट्रीम रूट (पूरा एरर पकड़ने के साथ)
-app.get('/stream', async (req, res) => {
+// 4. कॉमन स्ट्रीम प्रॉक्सी फंक्शन (Detailed Error के साथ)
+async function proxyAudioStream(targetUrl, req, res) {
   try {
-    const targetUrl = req.query.url;
-
     if (!targetUrl) {
       return res.status(400).json({
-        error: "URL Missing",
-        message: "स्ट्रीम के लिए ?url=असली_लिंक देना ज़रूरी है।"
+        error: 'URL Missing',
+        message: 'स्ट्रीम करने के लिए ऑडियो URL नहीं मिला।'
       });
     }
 
@@ -102,14 +108,14 @@ app.get('/stream', async (req, res) => {
       fetchHeaders['Range'] = req.headers.range;
     }
 
+    console.log('Proxying audio:', targetUrl);
     const response = await fetch(targetUrl, { headers: fetchHeaders });
 
-    // अगर ऑडियो लिंक से 200 या 206 नहीं मिला तो असली एरर स्क्रीन पर दिखाएं
     if (!response.ok) {
       const errorBody = await response.text().catch(() => 'Could not read error body');
       return res.status(response.status).json({
-        error: "Proxy Stream Error (Upstream Failed)",
-        step: "Fetching Audio URL",
+        error: 'Proxy Stream Error (Upstream Failed)',
+        step: 'Fetching Audio Stream URL',
         status: response.status,
         statusText: response.statusText,
         targetUrl: targetUrl,
@@ -117,7 +123,7 @@ app.get('/stream', async (req, res) => {
       });
     }
 
-    // हेडर्स आगे भेजें
+    // ज़रूरी हेडर्स कॉपी करें
     res.status(response.status);
     response.headers.forEach((value, key) => {
       const lowerKey = key.toLowerCase();
@@ -128,20 +134,21 @@ app.get('/stream', async (req, res) => {
 
     if (!response.body) {
       return res.status(500).json({
-        error: "Proxy Stream Error (Empty Body)",
-        message: "सामने वाले सर्वर से कोई ऑडियो डेटा नहीं मिला।"
+        error: 'Proxy Stream Error (Empty Body)',
+        step: 'Checking response.body',
+        targetUrl: targetUrl,
+        message: 'सामने वाले सर्वर से कोई ऑडियो डेटा नहीं मिला।'
       });
     }
 
-    // Node.js 18+ में Web Stream को पाइप करने का सही तरीका
     const nodeStream = Readable.fromWeb(response.body);
 
     nodeStream.on('error', (streamErr) => {
       console.error('Stream Pipe Error:', streamErr);
       if (!res.headersSent) {
         res.status(500).json({
-          error: "Proxy Stream Error (During Streaming)",
-          step: "Node Stream Pipe",
+          error: 'Proxy Stream Error (During Streaming)',
+          step: 'Node Stream Pipe',
           message: streamErr.message,
           stack: streamErr.stack
         });
@@ -156,8 +163,9 @@ app.get('/stream', async (req, res) => {
     console.error('Proxy Catch Error:', err);
     if (!res.headersSent) {
       res.status(500).json({
-        error: "Proxy Stream Error (Server Catch)",
-        step: "Main Try-Catch Block",
+        error: 'Proxy Stream Error (Server Catch)',
+        step: 'proxyAudioStream Catch Block',
+        targetUrl: targetUrl,
         message: err.message,
         cause: err.cause ? String(err.cause) : null,
         stack: err.stack
@@ -166,14 +174,83 @@ app.get('/stream', async (req, res) => {
       res.end();
     }
   }
+}
+
+// 5. डायरेक्ट /stream?url=... रूट
+app.get('/stream', async (req, res) => {
+  await proxyAudioStream(req.query.url, req, res);
 });
 
-// 5. अगर कोई गलत रूट खोला जाए तो साफ़ 404 एरर दिखे
+// 6. सॉन्ग ID से प्ले करने के लिए /play/:id रूट
+app.get('/play/:id', async (req, res) => {
+  try {
+    const trackId = req.params.id;
+    const trackInfoUrl = `${API_BASE}/track/?id=${encodeURIComponent(trackId)}&quality=HIGH`;
+
+    console.log('Fetching playback info:', trackInfoUrl);
+    const infoRes = await fetch(trackInfoUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Accept': 'application/json'
+      }
+    });
+
+    if (!infoRes.ok) {
+      const errorText = await infoRes.text().catch(() => 'No details');
+      return res.status(infoRes.status).json({
+        error: 'Playback Info Fetch Failed',
+        step: 'Getting Stream URL from Track ID',
+        trackId: trackId,
+        status: infoRes.status,
+        statusText: infoRes.statusText,
+        targetUrl: trackInfoUrl,
+        details: errorText.slice(0, 500)
+      });
+    }
+
+    const infoData = await infoRes.json();
+
+    // अलग-अलग API रिस्पॉन्स फॉर्मेट से ऑडियो URL निकालने की कोशिश
+    let audioUrl =
+      infoData.streamUrl ||
+      infoData.url ||
+      (infoData.urls && infoData.urls[0]) ||
+      (infoData.data && (infoData.data.streamUrl || infoData.data.url)) ||
+      (Array.isArray(infoData) && infoData[2] && infoData[2].OriginalTrackUrl);
+
+    if (!audioUrl) {
+      return res.status(404).json({
+        error: 'Stream URL Not Found in Response',
+        step: 'Parsing Track Playback JSON',
+        trackId: trackId,
+        receivedKeys: Object.keys(infoData),
+        rawSample: JSON.stringify(infoData).slice(0, 500)
+      });
+    }
+
+    await proxyAudioStream(audioUrl, req, res);
+
+  } catch (err) {
+    console.error('Play Route Error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: 'Play Route Crash',
+        step: '/play/:id Try-Catch',
+        trackId: req.params.id,
+        message: err.message,
+        cause: err.cause ? String(err.cause) : null,
+        stack: err.stack
+      });
+    }
+  }
+});
+
+// 7. गलत रूट के लिए 404
 app.use((req, res) => {
   res.status(404).json({
-    error: "Route Not Found",
+    error: 'Route Not Found',
     message: `आपने गलत पता खोला है: ${req.originalUrl}`,
-    availableRoutes: ["/", "/debug", "/search?q=...", "/stream?url=..."]
+    availableRoutes: ['/', '/debug', '/search?q=...', '/play/:id', '/stream?url=...']
   });
 });
 
