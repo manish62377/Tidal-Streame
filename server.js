@@ -16,6 +16,9 @@ let runtimeTidalAuth =
   process.env.TIDAL_BEARER_TOKEN ||
   'Bearer eyJraWQiOiJ2OU1GbFhqWSIsImFsZyI6IkVTMjU2In0.eyJ0eXBlIjoibzJfYWNjZXNzIiwic2NvcGUiOiIiLCJnVmVyIjowLCJzVmVyIjowLCJjaWQiOjEzNTU3LCJhdCI6IklOVEVSTkFMIiwiZXhwIjoxNzk3NTI2MDg4LCJpc3MiOiJodHRwczovL2F1dGgudGlkYWwuY29tL3YxIn0.B_W35i9LIKkv_r2htOHkTUc51bB5Stm09ySkidrpY7WnLELcSHLd0TVfO6vXqeu_rnH1BBm-o-E9lu0g6Nw8EQ';
 
+// सुरक्षित Fallback टोकन अलग से स्टोर करें ताकि खराब auto-token इसे खराब न करे
+const INITIAL_FALLBACK_AUTH = runtimeTidalAuth;
+
 // इन-मेमोरी ऑटो-टोकन स्टोर (hifi.odskyler.com/token के लिए)
 let activeProxyToken = process.env.HIFI_BEARER_TOKEN || null;
 let proxyTokenExpiresAt = activeProxyToken ? Date.now() + 55 * 60 * 1000 : 0;
@@ -87,28 +90,90 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   }
 }
 
-// JWT से exp निकालने का हेल्पर
-function parseJwtExpiryMs(authHeaderOrToken) {
+// JWT से payload सुरक्षित रूप से निकालने का हेल्पर
+function decodeJwtPayload(authHeaderOrToken) {
   try {
     const raw = String(authHeaderOrToken || '').replace(/^Bearer\s+/i, '').trim();
     const parts = raw.split('.');
-    if (parts.length !== 3) return 0;
-    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-    return payload?.exp ? Number(payload.exp) * 1000 : 0;
+    if (parts.length !== 3) return null;
+    const jsonStr = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const payload = JSON.parse(jsonStr);
+    return payload && typeof payload === 'object' ? payload : null;
   } catch {
-    return 0;
+    return null;
   }
 }
 
-// Upgraded Auto-Token: Single-Flight Lock + Timeout + Fallback Auto-Sync
-async function getAutoToken(forceRefresh = false) {
+// JWT से exp निकालने का हेल्पर (पुराने फ़ंक्शन्स के साथ कम्पैटिबल)
+function parseJwtExpiryMs(authHeaderOrToken) {
+  const payload = decodeJwtPayload(authHeaderOrToken);
+  return payload?.exp ? Number(payload.exp) * 1000 : 0;
+}
+
+// चेक करें कि टोकन वास्तव में वैध और अन-एक्सपायर्ड Tidal JWT है या नहीं
+function isValidTidalJwt(token) {
+  const raw = String(token || '').replace(/^Bearer\s+/i, '').trim();
+  const payload = decodeJwtPayload(raw);
+  if (!payload) return { valid: false, reason: 'Invalid JWT structure/payload' };
+
   const now = Date.now();
-  // अगर टोकन वैध है और एक्सपायरी में 2 मिनट से ज़्यादा बाकी हैं, तो कैश्ड टोकन दें
-  if (!forceRefresh && activeProxyToken && now < proxyTokenExpiresAt - 120000) {
-    return activeProxyToken;
+  const expMs = payload.exp ? Number(payload.exp) * 1000 : 0;
+  if (expMs > 0 && expMs <= now + 60 * 1000) {
+    return { valid: false, reason: 'Token expired or expiring within 1m' };
   }
 
-  // अगर पहले से नया टोकन फ़ेच हो रहा है, तो उसी promise का इंतज़ार करें
+  // Tidal के टोकन में आमतौर पर iss में tidal.com होता है (जैसे https://auth.tidal.com/v1)
+  if (payload.iss && !String(payload.iss).toLowerCase().includes('tidal.com')) {
+    return { valid: false, reason: `Unexpected issuer: ${payload.iss}` };
+  }
+
+  return { valid: true, expMs, payload };
+}
+
+// किसी भी JSON स्ट्रक्चर या टेक्स्ट से सबसे पहले मिलने वाला साफ़ JWT निकालें
+function extractTokenCandidate(rawText) {
+  const cleanText = String(rawText || '').trim();
+  if (!cleanText) return null;
+
+  // 1) JSON के रूप में पार्स करने की कोशिश करें
+  try {
+    const data = JSON.parse(cleanText);
+    const directCandidates = [
+      data?.access_token,
+      data?.token,
+      data?.jwt,
+      data?.data?.access_token,
+      data?.data?.token,
+      data?.data?.jwt,
+      data?.result?.token,
+      data?.result?.access_token
+    ].filter(Boolean);
+
+    for (const c of directCandidates) {
+      const cleaned = String(c).replace(/^Bearer\s+/i, '').trim();
+      if (cleaned.split('.').length === 3) return cleaned;
+    }
+
+    // अगर सीधा फ़ील्ड नहीं मिला, तो JSON में किसी भी JWT पैटर्न को ढूँढें
+    const nestedMatch = JSON.stringify(data).match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+    if (nestedMatch) return nestedMatch[0];
+  } catch {
+    // 2) अगर JSON नहीं है (plain text या अलग फॉर्मैट), तो सीधे JWT Regex लगाएं
+    const textMatch = cleanText.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+    if (textMatch) return textMatch[0];
+  }
+
+  return null;
+}
+
+// Upgraded Auto-Token: Single-Flight Lock + Smart Extraction + JWT Validation + Safe Fallback
+async function getAutoToken(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && activeProxyToken && now < proxyTokenExpiresAt - 120000) {
+    const check = isValidTidalJwt(activeProxyToken);
+    if (check.valid) return activeProxyToken;
+  }
+
   if (pendingTokenPromise) {
     return pendingTokenPromise;
   }
@@ -118,33 +183,37 @@ async function getAutoToken(forceRefresh = false) {
       const tokenRes = await fetchWithTimeout(`${PROXY_HOST}/token`, {
         headers: {
           'User-Agent': 'Mozilla/5.0',
+          'Accept': 'application/json, text/plain, */*',
           'Referer': `${FRONTEND_URL}/`
         }
       }, 8000);
 
       if (!tokenRes.ok) {
-        console.warn(`[TOKEN] Upstream returned ${tokenRes.status}`);
-        return activeProxyToken || null; // पुराने से काम चलाने की कोशिश करें
+        console.warn(`[TOKEN] Upstream returned HTTP ${tokenRes.status}`);
+        return activeProxyToken || null;
       }
 
-      const tokenData = await tokenRes.json();
-      const fetchedToken =
-        tokenData?.access_token ||
-        tokenData?.token ||
-        tokenData?.data?.token ||
-        tokenData?.data?.access_token ||
-        null;
+      const rawText = await tokenRes.text();
+      const candidate = extractTokenCandidate(rawText);
 
-      if (fetchedToken) {
-        activeProxyToken = String(fetchedToken).replace(/^Bearer\s+/i, '').trim();
-        const jwtExp = parseJwtExpiryMs(activeProxyToken);
-        proxyTokenExpiresAt = jwtExp > now ? jwtExp : now + 50 * 60 * 1000;
-
-        // आखिरी वर्किंग टोकन को fallback में भी ऑटो-सेव कर दें
-        runtimeTidalAuth = `Bearer ${activeProxyToken}`;
-        console.log(`[TOKEN] Auto-refreshed. Valid until: ${new Date(proxyTokenExpiresAt).toISOString()}`);
-        return activeProxyToken;
+      if (!candidate) {
+        console.warn(`[TOKEN] No JWT found in /token response. Preview: ${rawText.slice(0, 120)}`);
+        return activeProxyToken || null;
       }
+
+      const validation = isValidTidalJwt(candidate);
+      if (!validation.valid) {
+        console.warn(`[TOKEN] Rejected upstream token: ${validation.reason}`);
+        return activeProxyToken || null;
+      }
+
+      activeProxyToken = candidate;
+      proxyTokenExpiresAt = validation.expMs > now ? validation.expMs : now + 50 * 60 * 1000;
+
+      // सिर्फ़ वैलिडेशन पास होने के बाद ही fallback टोकन अपडेट करें
+      runtimeTidalAuth = `Bearer ${activeProxyToken}`;
+      console.log(`[TOKEN] Auto-refreshed (validated). Valid until: ${new Date(proxyTokenExpiresAt).toISOString()}`);
+      return activeProxyToken;
     } catch (err) {
       console.error('[TOKEN] Auto-fetch error:', err?.message || err);
     } finally {
