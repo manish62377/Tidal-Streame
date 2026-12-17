@@ -11,23 +11,20 @@ const PROXY_HOST = 'https://hifi.odskyler.com';
 app.use(cors());
 app.use(express.json());
 
-// Fallback Tidal Search Auth (env ya aakhiri working token)
+// Fallback Tidal Search Auth (Render env TIDAL_BEARER_TOKEN ya /admin/set-token se update karein)
 let runtimeTidalAuth =
   process.env.TIDAL_BEARER_TOKEN ||
   'Bearer eyJraWQiOiJ2OU1GbFhqWSIsImFsZyI6IkVTMjU2In0.eyJ0eXBlIjoibzJfYWNjZXNzIiwic2NvcGUiOiIiLCJnVmVyIjowLCJzVmVyIjowLCJjaWQiOjEzNTU3LCJhdCI6IklOVEVSTkFMIiwiZXhwIjoxNzk3NTI2MDg4LCJpc3MiOiJodHRwczovL2F1dGgudGlkYWwuY29tL3YxIn0.B_W35i9LIKkv_r2htOHkTUc51bB5Stm09ySkidrpY7WnLELcSHLd0TVfO6vXqeu_rnH1BBm-o-E9lu0g6Nw8EQ';
 
-// Surakshit Fallback token alag se store karein taaki kharab auto-token ise kharab na kare
-const INITIAL_FALLBACK_AUTH = runtimeTidalAuth;
-
-// In-memory auto-token store (hifi.odskyler.com/token ke liye)
+// In-memory auto-token store (sirf valid JWT store hoga)
 let activeProxyToken = process.env.HIFI_BEARER_TOKEN || null;
 let proxyTokenExpiresAt = activeProxyToken ? Date.now() + 55 * 60 * 1000 : 0;
 let pendingTokenPromise = null; // In-flight lock taaki ek saath kai requests /token ko hit na karein
 
-// In-Memory DASH Combined Cache (Render 512MB RAM ke liye 100MB ki surakshit limit + 5 Minute TTL)
-const dashCache = new Map(); // key: trackId -> { buffer, contentLength, mimeType, format, audioQuality, bitrateKbps, expiresAt }
-const activeDownloads = new Map(); // Duplicate download rokne ke liye (Probe + Play ek hi promise use karenge)
-const MAX_CACHE_BYTES = 100 * 1024 * 1024; // 100 MB maximum
+// In-Memory DASH Combined Cache (Render 512MB RAM ke liye 100MB limit + 5 Minute TTL)
+const dashCache = new Map();
+const activeDownloads = new Map();
+const MAX_CACHE_BYTES = 100 * 1024 * 1024; // 100 MB
 const CACHE_TTL_MS = 5 * 60 * 1000;        // 5 minute
 let currentCacheBytes = 0;
 
@@ -55,16 +52,13 @@ function getCachedDash(id) {
 
 function setCachedDash(id, entry) {
   cleanupExpiredCache();
-  // Agar koi ek hi gaana 100MB se bada ho, toh use cache na karein
   if (entry.contentLength > MAX_CACHE_BYTES) return;
 
-  // Agar yahi gaana pehle se cache mein hai toh purana size ghata dein
   if (dashCache.has(id)) {
     currentCacheBytes -= dashCache.get(id).contentLength;
     dashCache.delete(id);
   }
 
-  // Jab tak jagah na ban jaye, sabse purane gaane hatate jayein (FIFO)
   while (currentCacheBytes + entry.contentLength > MAX_CACHE_BYTES && dashCache.size > 0) {
     const oldestKey = dashCache.keys().next().value;
     const oldestEntry = dashCache.get(oldestKey);
@@ -76,10 +70,9 @@ function setCachedDash(id, entry) {
   currentCacheBytes += entry.contentLength;
 }
 
-// Har 60 second mein expire gaane RAM se hatao
 setInterval(cleanupExpiredCache, 60 * 1000).unref();
 
-// Safe fetch wrapper with timeout taaki koi bhi bahari request hang na ho
+// Safe fetch wrapper with timeout
 async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -104,68 +97,52 @@ function decodeJwtPayload(authHeaderOrToken) {
   }
 }
 
-// JWT se exp nikalne ka helper
 function parseJwtExpiryMs(authHeaderOrToken) {
   const payload = decodeJwtPayload(authHeaderOrToken);
   return payload?.exp ? Number(payload.exp) * 1000 : 0;
 }
 
-// Token validate karein (JWT aur non-JWT opaque token dono ke liye)
-function validateTokenCandidate(token, expiresInSec = 0) {
+// Strict Tidal JWT Validator (opaque / non-JWT token ko reject karega)
+function validateTidalJwt(token) {
   const raw = String(token || '').replace(/^Bearer\s+/i, '').trim();
-  if (!raw || raw.length < 16) {
-    return { valid: false, reason: 'Token missing or too short' };
+  if (!raw) return { valid: false, reason: 'Empty token' };
+
+  const parts = raw.split('.');
+  if (parts.length !== 3) {
+    return { valid: false, reason: 'Not a JWT format (opaque token rejected)' };
+  }
+
+  const payload = decodeJwtPayload(raw);
+  if (!payload) {
+    return { valid: false, reason: 'Invalid JWT payload' };
   }
 
   const now = Date.now();
-  const parts = raw.split('.');
-
-  // Case 1: Agar JWT format (3 parts) hai
-  if (parts.length === 3) {
-    const payload = decodeJwtPayload(raw);
-    if (!payload) return { valid: false, reason: 'Invalid JWT payload' };
-
-    const expMs = payload.exp ? Number(payload.exp) * 1000 : 0;
-    if (expMs > 0 && expMs <= now + 60 * 1000) {
-      return { valid: false, reason: 'JWT token expired or expiring within 1m' };
-    }
-    if (payload.iss && !String(payload.iss).toLowerCase().includes('tidal.com')) {
-      return { valid: false, reason: `Unexpected issuer: ${payload.iss}` };
-    }
-    return {
-      valid: true,
-      type: 'jwt',
-      token: raw,
-      expMs: expMs > now ? expMs : now + 50 * 60 * 1000
-    };
+  const expMs = payload.exp ? Number(payload.exp) * 1000 : 0;
+  if (expMs > 0 && expMs <= now + 60 * 1000) {
+    return { valid: false, reason: 'JWT token expired or expiring within 1m' };
   }
 
-  // Case 2: Opaque / Hex token (jaise hifi.odskyler.com/token ab de raha hai)
-  const fallbackExp = expiresInSec > 0
-    ? now + Math.max(expiresInSec - 60, 60) * 1000
-    : now + 50 * 60 * 1000;
+  if (payload.iss && !String(payload.iss).toLowerCase().includes('tidal.com')) {
+    return { valid: false, reason: `Unexpected issuer: ${payload.iss}` };
+  }
 
   return {
     valid: true,
-    type: 'opaque',
     token: raw,
-    expMs: fallbackExp
+    expMs: expMs > now ? expMs : now + 50 * 60 * 1000
   };
 }
 
-// Kisi bhi JSON structure ya plain text se token (JWT ya opaque access_token) nikalen
-function extractTokenData(rawText) {
+// Response se sirf valid JWT string nikalne ka helper
+function extractJwtCandidate(rawText) {
   const cleanText = String(rawText || '').trim();
   if (!cleanText) return null;
 
-  // 1) JSON ke roop mein parse karne ki koshish karein
+  // 1) JSON check
   try {
     const data = JSON.parse(cleanText);
-    const expiresInSec = Number(
-      data?.expires_in || data?.data?.expires_in || data?.expiresIn || 0
-    );
-
-    const directCandidates = [
+    const candidates = [
       data?.access_token,
       data?.token,
       data?.jwt,
@@ -176,34 +153,30 @@ function extractTokenData(rawText) {
       data?.result?.access_token
     ].filter((v) => typeof v === 'string' && v.trim().length > 0);
 
-    for (const c of directCandidates) {
+    for (const c of candidates) {
       const cleaned = c.replace(/^Bearer\s+/i, '').trim();
-      if (cleaned.length >= 16) {
-        return { token: cleaned, expiresInSec };
+      if (cleaned.split('.').length === 3) {
+        return cleaned;
       }
     }
 
-    // Agar seedha field nahi mila, toh JSON mein JWT pattern dhoondhein
     const nestedMatch = JSON.stringify(data).match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
-    if (nestedMatch) return { token: nestedMatch[0], expiresInSec };
+    if (nestedMatch) return nestedMatch[0];
   } catch {
-    // 2) Agar JSON nahi hai, toh JWT regex ya plain token try karein
+    // 2) Plain text regex check
     const textMatch = cleanText.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
-    if (textMatch) return { token: textMatch[0], expiresInSec: 0 };
-
-    if (/^[A-Za-z0-9._-]{24,}$/.test(cleanText)) {
-      return { token: cleanText, expiresInSec: 0 };
-    }
+    if (textMatch) return textMatch[0];
   }
 
   return null;
 }
 
-// Upgraded Auto-Token: Single-Flight Lock + Opaque & JWT Support + Safe Fallback
+// Auto-Token: Single-Flight Lock + Strict JWT Validation
 async function getAutoToken(forceRefresh = false) {
   const now = Date.now();
   if (!forceRefresh && activeProxyToken && now < proxyTokenExpiresAt - 120000) {
-    return activeProxyToken;
+    const check = validateTidalJwt(activeProxyToken);
+    if (check.valid) return activeProxyToken;
   }
 
   if (pendingTokenPromise) {
@@ -222,45 +195,41 @@ async function getAutoToken(forceRefresh = false) {
 
       if (!tokenRes.ok) {
         console.warn(`[TOKEN] Upstream returned HTTP ${tokenRes.status}`);
-        return activeProxyToken || null;
+        return null;
       }
 
       const rawText = await tokenRes.text();
-      const extracted = extractTokenData(rawText);
+      const candidate = extractJwtCandidate(rawText);
 
-      if (!extracted?.token) {
-        console.warn(`[TOKEN] No token found in /token response. Preview: ${rawText.slice(0, 140)}`);
-        return activeProxyToken || null;
+      if (!candidate) {
+        console.warn(`[TOKEN] No valid JWT found in /token response (non-JWT rejected). Preview: ${rawText.slice(0, 120)}`);
+        return null;
       }
 
-      const validation = validateTokenCandidate(extracted.token, extracted.expiresInSec);
+      const validation = validateTidalJwt(candidate);
       if (!validation.valid) {
         console.warn(`[TOKEN] Rejected upstream token: ${validation.reason}`);
-        return activeProxyToken || null;
+        return null;
       }
 
       activeProxyToken = validation.token;
       proxyTokenExpiresAt = validation.expMs;
+      runtimeTidalAuth = `Bearer ${activeProxyToken}`;
 
-      // Sirf valid JWT ko fallback mein sync karein taaki valid fallback token overwrite na ho
-      if (validation.type === 'jwt') {
-        runtimeTidalAuth = `Bearer ${activeProxyToken}`;
-      }
-
-      console.log(`[TOKEN] Auto-refreshed (${validation.type}). Valid until: ${new Date(proxyTokenExpiresAt).toISOString()}`);
+      console.log(`[TOKEN] Auto-refreshed valid JWT. Valid until: ${new Date(proxyTokenExpiresAt).toISOString()}`);
       return activeProxyToken;
     } catch (err) {
       console.error('[TOKEN] Auto-fetch error:', err?.message || err);
     } finally {
       pendingTokenPromise = null;
     }
-    return activeProxyToken || null;
+    return null;
   })();
 
   return pendingTokenPromise;
 }
 
-// Server start hote hi ek baar token warm-up karein aur har 20 minute mein chupchaap refresh karein
+// Server start hote hi ek baar check karein aur har 20 minute mein refresh karein
 getAutoToken(true);
 setInterval(() => getAutoToken(false), 20 * 60 * 1000).unref();
 
@@ -317,7 +286,6 @@ function buildCoverUrl(coverId) {
   return `https://resources.tidal.com/images/${slug}/640x640.jpg`;
 }
 
-// MPD se duration (seconds) nikalne ka helper
 function parseMpdDurationSec(xml) {
   const match = xml.match(/mediaPresentationDuration="PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?"/i);
   if (!match) return 0;
@@ -371,7 +339,6 @@ function parseDashMpd(xml) {
   };
 }
 
-// Saare DASH segments ko ek saath batch mein tezi se download kar ek Buffer mein combine karein (concurrency = 12)
 async function downloadAndCombineDashSegments(segmentUrls, headers, concurrency = 12) {
   const results = new Array(segmentUrls.length);
   for (let i = 0; i < segmentUrls.length; i += concurrency) {
@@ -389,7 +356,6 @@ async function downloadAndCombineDashSegments(segmentUrls, headers, concurrency 
   return Buffer.concat(results);
 }
 
-// HTTP Range header parse karke Buffer se 206 Partial Content ya 200 bhejne wala helper
 function serveBufferWithRange(req, res, entry) {
   const { buffer, contentLength, mimeType, format, audioQuality, bitrateKbps } = entry;
 
@@ -526,7 +492,7 @@ app.get('/', (req, res) => {
   });
 });
 
-// Zero-restart hot update endpoint
+// Zero-restart hot update endpoint (sirf valid JWT accept karega)
 app.post('/admin/set-token', (req, res) => {
   const secret = process.env.ADMIN_SECRET;
   if (secret && req.headers['x-admin-secret'] !== secret) {
@@ -536,11 +502,19 @@ app.post('/admin/set-token', (req, res) => {
   if (!incoming) {
     return res.status(400).json({ error: 'Missing token in JSON body' });
   }
-  runtimeTidalAuth = /^Bearer\s+/i.test(incoming) ? incoming : `Bearer ${incoming}`;
-  const expMs = parseJwtExpiryMs(runtimeTidalAuth);
+
+  const check = validateTidalJwt(incoming);
+  if (!check.valid) {
+    return res.status(400).json({ error: `Invalid JWT token: ${check.reason}` });
+  }
+
+  runtimeTidalAuth = `Bearer ${check.token}`;
+  activeProxyToken = check.token;
+  proxyTokenExpiresAt = check.expMs;
+
   return res.json({
     ok: true,
-    validUntil: expMs ? new Date(expMs).toISOString() : 'unknown'
+    validUntil: new Date(check.expMs).toISOString()
   });
 });
 
@@ -617,7 +591,7 @@ app.get('/search', async (req, res) => {
   }
 });
 
-// 2. Stream Endpoint (Unified DASH Buffer + Range Seeking + Deduplication + Real Content-Length & Bitrate)
+// 2. Stream Endpoint
 app.get('/play/:id', async (req, res) => {
   const id = String(req.params.id || '').trim();
   const targetUrl = String(req.query.url || '').trim();
@@ -625,7 +599,6 @@ app.get('/play/:id', async (req, res) => {
   const debugLog = [];
 
   try {
-    // 0. Agar pehle se cache mein combined file maujood hai toh turant serve karein (Zero-latency Seek!)
     if (id && !targetUrl) {
       const cached = getCachedDash(id);
       if (cached) {
@@ -633,7 +606,6 @@ app.get('/play/:id', async (req, res) => {
       }
     }
 
-    // 1. Agar yahi gaana abhi download/combine ho raha hai -> dobara download na karein, usi ka wait karein
     if (id && !targetUrl && activeDownloads.has(id)) {
       const entry = await activeDownloads.get(id);
       return serveBufferWithRange(req, res, entry);
@@ -649,7 +621,7 @@ app.get('/play/:id', async (req, res) => {
       let proxyToken = await getAutoToken(false);
       for (const q of qualities) {
         if (!proxyToken) {
-          debugLog.push({ url: `${PROXY_HOST}/token`, error: 'Auto token unavailable' });
+          debugLog.push({ url: `${PROXY_HOST}/token`, error: 'Valid JWT auto token unavailable' });
           break;
         }
 
@@ -767,7 +739,6 @@ app.get('/play/:id', async (req, res) => {
       'Referer': `${FRONTEND_URL}/`
     };
 
-    // DASH -> saare segments ek saath combine karein (12x parallel), phir Range + Content-Length + Bitrate ke saath serve karein
     if (streamInfo.type === 'dash' && Array.isArray(streamInfo.segmentUrls) && streamInfo.segmentUrls.length > 0) {
       const downloadPromise = (async () => {
         const combinedBuffer = await downloadAndCombineDashSegments(streamInfo.segmentUrls, commonHeaders, 12);
@@ -803,7 +774,6 @@ app.get('/play/:id', async (req, res) => {
       }
     }
 
-    // Direct Stream (Range passthrough ke saath)
     if (req.headers.range) commonHeaders.Range = req.headers.range;
 
     const upstreamRes = await fetchWithTimeout(streamInfo.url, { headers: commonHeaders }, 15000);
