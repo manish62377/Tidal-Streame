@@ -11,21 +11,21 @@ const PROXY_HOST = 'https://hifi.odskyler.com';
 app.use(cors());
 app.use(express.json());
 
-// Fallback Tidal Search Auth (Render env TIDAL_BEARER_TOKEN ya /admin/set-token se update karein)
+// 1) Tidal API Search Auth (Sirf JWT token - Render env TIDAL_BEARER_TOKEN ya /admin/set-token se update karein)
 let runtimeTidalAuth =
   process.env.TIDAL_BEARER_TOKEN ||
-  'Bearer eyJraWQiOiJ2OU1GbFhqWSIsImFsZyI6IkVTMjU2In0.eyJ0eXBlIjoibzJfYWNjZXNzIiwic2NvcGUiOiIiLCJnVmVyIjowLCJzVmVyIjowLCJjaWQiOjEzNTU3LCJhdCI6IklOVEVSTkFMIiwiZXhwIjoxNzk3NTI2MDg4LCJpc3MiOiJodHRwczovL2F1dGgudGlkYWwuY29tL3YxIn0.B_W35i9LIKkv_r2htOHkTUc51bB5Stm09ySkidrpY7WnLELcSHLd0TVfO6vXqeu_rnH1BBm-o-E9lu0g6Nw8EQ';
+  'Bearer eyJraWQiOiJ2OU1GbFhqWSIsImFsZyI6IkVTMjU2In0.eyJ0eXBlIjoibzJfYWNjZXNzIiwic2NvcGUiOiIiLCJnVmVyIjowLCJzVmVyIjowLCJjaWQiOjEzNTU3LCJhdCI6IklOVEVSTkFMIiwiZXhwIjoxNzk3NTQxNzAxLCJpc3MiOiJodHRwczovL2F1dGgudGlkYWwuY29tL3YxIn0.iICubnNJAqQ3b1RUoQcq21mIeGpIE13dBW1A4JnSxnbx07KXh4gDzp0ZKxsrhk934VByzkR5PsaXMg3BoqNyvA';
 
-// In-memory auto-token store (sirf valid JWT store hoga)
+// 2) hifi.odskyler.com Proxy Token Store (Sirf /manifests ke liye opaque hex token)
 let activeProxyToken = process.env.HIFI_BEARER_TOKEN || null;
-let proxyTokenExpiresAt = activeProxyToken ? Date.now() + 55 * 60 * 1000 : 0;
-let pendingTokenPromise = null; // In-flight lock taaki ek saath kai requests /token ko hit na karein
+let proxyTokenExpiresAt = activeProxyToken ? Date.now() + 9 * 60 * 1000 : 0;
+let pendingProxyTokenPromise = null;
 
 // In-Memory DASH Combined Cache (Render 512MB RAM ke liye 100MB limit + 5 Minute TTL)
 const dashCache = new Map();
 const activeDownloads = new Map();
-const MAX_CACHE_BYTES = 100 * 1024 * 1024; // 100 MB
-const CACHE_TTL_MS = 5 * 60 * 1000;        // 5 minute
+const MAX_CACHE_BYTES = 100 * 1024 * 1024;
+const CACHE_TTL_MS = 5 * 60 * 1000;
 let currentCacheBytes = 0;
 
 function cleanupExpiredCache() {
@@ -72,7 +72,6 @@ function setCachedDash(id, entry) {
 
 setInterval(cleanupExpiredCache, 60 * 1000).unref();
 
-// Safe fetch wrapper with timeout
 async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -83,7 +82,6 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   }
 }
 
-// JWT se payload surakshit roop se nikalne ka helper
 function decodeJwtPayload(authHeaderOrToken) {
   try {
     const raw = String(authHeaderOrToken || '').replace(/^Bearer\s+/i, '').trim();
@@ -102,136 +100,76 @@ function parseJwtExpiryMs(authHeaderOrToken) {
   return payload?.exp ? Number(payload.exp) * 1000 : 0;
 }
 
-// Strict Tidal JWT Validator (opaque / non-JWT token ko reject karega)
 function validateTidalJwt(token) {
   const raw = String(token || '').replace(/^Bearer\s+/i, '').trim();
   if (!raw) return { valid: false, reason: 'Empty token' };
-
   const parts = raw.split('.');
-  if (parts.length !== 3) {
-    return { valid: false, reason: 'Not a JWT format (opaque token rejected)' };
-  }
-
+  if (parts.length !== 3) return { valid: false, reason: 'Not a JWT format' };
   const payload = decodeJwtPayload(raw);
-  if (!payload) {
-    return { valid: false, reason: 'Invalid JWT payload' };
-  }
-
+  if (!payload) return { valid: false, reason: 'Invalid JWT payload' };
   const now = Date.now();
   const expMs = payload.exp ? Number(payload.exp) * 1000 : 0;
   if (expMs > 0 && expMs <= now + 60 * 1000) {
     return { valid: false, reason: 'JWT token expired or expiring within 1m' };
   }
-
-  if (payload.iss && !String(payload.iss).toLowerCase().includes('tidal.com')) {
-    return { valid: false, reason: `Unexpected issuer: ${payload.iss}` };
-  }
-
-  return {
-    valid: true,
-    token: raw,
-    expMs: expMs > now ? expMs : now + 50 * 60 * 1000
-  };
+  return { valid: true, token: raw, expMs: expMs > now ? expMs : now + 50 * 60 * 1000 };
 }
 
-// Response se sirf valid JWT string nikalne ka helper
-function extractJwtCandidate(rawText) {
-  const cleanText = String(rawText || '').trim();
-  if (!cleanText) return null;
-
-  // 1) JSON check
-  try {
-    const data = JSON.parse(cleanText);
-    const candidates = [
-      data?.access_token,
-      data?.token,
-      data?.jwt,
-      data?.data?.access_token,
-      data?.data?.token,
-      data?.data?.jwt,
-      data?.result?.token,
-      data?.result?.access_token
-    ].filter((v) => typeof v === 'string' && v.trim().length > 0);
-
-    for (const c of candidates) {
-      const cleaned = c.replace(/^Bearer\s+/i, '').trim();
-      if (cleaned.split('.').length === 3) {
-        return cleaned;
-      }
-    }
-
-    const nestedMatch = JSON.stringify(data).match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
-    if (nestedMatch) return nestedMatch[0];
-  } catch {
-    // 2) Plain text regex check
-    const textMatch = cleanText.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
-    if (textMatch) return textMatch[0];
-  }
-
-  return null;
-}
-
-// Auto-Token: Single-Flight Lock + Strict JWT Validation
-async function getAutoToken(forceRefresh = false) {
+// Auto-fetch opaque hex token ONLY for hifi.odskyler.com/manifests (expires_in: 600s)
+async function getProxyToken(forceRefresh = false) {
   const now = Date.now();
-  if (!forceRefresh && activeProxyToken && now < proxyTokenExpiresAt - 120000) {
-    const check = validateTidalJwt(activeProxyToken);
-    if (check.valid) return activeProxyToken;
+  if (!forceRefresh && activeProxyToken && now < proxyTokenExpiresAt - 30000) {
+    return activeProxyToken;
   }
 
-  if (pendingTokenPromise) {
-    return pendingTokenPromise;
+  if (pendingProxyTokenPromise) {
+    return pendingProxyTokenPromise;
   }
 
-  pendingTokenPromise = (async () => {
+  pendingProxyTokenPromise = (async () => {
     try {
       const tokenRes = await fetchWithTimeout(`${PROXY_HOST}/token`, {
         headers: {
           'User-Agent': 'Mozilla/5.0',
-          'Accept': 'application/json, text/plain, */*',
+          'Accept': 'application/json',
           'Referer': `${FRONTEND_URL}/`
         }
       }, 8000);
 
       if (!tokenRes.ok) {
-        console.warn(`[TOKEN] Upstream returned HTTP ${tokenRes.status}`);
-        return null;
+        console.warn(`[PROXY-TOKEN] Upstream returned HTTP ${tokenRes.status}`);
+        return activeProxyToken || null;
       }
 
-      const rawText = await tokenRes.text();
-      const candidate = extractJwtCandidate(rawText);
+      const data = await tokenRes.json();
+      const token = String(data?.access_token || '').trim();
+      const expiresInSec = Number(data?.expires_in || 600);
 
-      if (!candidate) {
-        console.warn(`[TOKEN] No valid JWT found in /token response (non-JWT rejected). Preview: ${rawText.slice(0, 120)}`);
-        return null;
+      if (!token || token.length < 16) {
+        console.warn('[PROXY-TOKEN] Invalid access_token in /token response');
+        return activeProxyToken || null;
       }
 
-      const validation = validateTidalJwt(candidate);
-      if (!validation.valid) {
-        console.warn(`[TOKEN] Rejected upstream token: ${validation.reason}`);
-        return null;
-      }
+      activeProxyToken = token;
+      // Refresh 60s before actual expiry (e.g. 9 min for 600s)
+      proxyTokenExpiresAt = Date.now() + Math.max(expiresInSec - 60, 60) * 1000;
 
-      activeProxyToken = validation.token;
-      proxyTokenExpiresAt = validation.expMs;
-      runtimeTidalAuth = `Bearer ${activeProxyToken}`;
-
-      console.log(`[TOKEN] Auto-refreshed valid JWT. Valid until: ${new Date(proxyTokenExpiresAt).toISOString()}`);
+      console.log(`[PROXY-TOKEN] Refreshed for /manifests. Valid until: ${new Date(proxyTokenExpiresAt).toISOString()}`);
       return activeProxyToken;
     } catch (err) {
-      console.error('[TOKEN] Auto-fetch error:', err?.message || err);
+      console.error('[PROXY-TOKEN] Auto-fetch error:', err?.message || err);
     } finally {
-      pendingTokenPromise = null;
+      pendingProxyTokenPromise = null;
     }
-    return null;
+    return activeProxyToken || null;
   })();
 
-  return pendingTokenPromise;
+  return pendingProxyTokenPromise;
 }
 
-// Server start hote hi ek baar check karein aur har 20 minute mein refresh karein
-getAutoToken(true);
-setInterval(() => getAutoToken(false), 20 * 60 * 1000).unref();
+// Server start hote hi proxy token warm-up karein aur har 8 minute mein refresh karein
+getProxyToken(true);
+setInterval(() => getProxyToken(false), 8 * 60 * 1000).unref();
 
 function detectRealAudioFormat(rawContentType, url = '', fallbackCodec = '', audioQuality = '') {
   const ct = String(rawContentType || '').toLowerCase();
@@ -289,10 +227,7 @@ function buildCoverUrl(coverId) {
 function parseMpdDurationSec(xml) {
   const match = xml.match(/mediaPresentationDuration="PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?"/i);
   if (!match) return 0;
-  const hours = Number(match[1] || 0);
-  const mins = Number(match[2] || 0);
-  const secs = Number(match[3] || 0);
-  return hours * 3600 + mins * 60 + secs;
+  return Number(match[1] || 0) * 3600 + Number(match[2] || 0) * 60 + Number(match[3] || 0);
 }
 
 function parseDashMpd(xml) {
@@ -343,15 +278,15 @@ async function downloadAndCombineDashSegments(segmentUrls, headers, concurrency 
   const results = new Array(segmentUrls.length);
   for (let i = 0; i < segmentUrls.length; i += concurrency) {
     const batch = segmentUrls.slice(i, i + concurrency);
-    const batchPromises = batch.map(async (segUrl, idx) => {
-      const segRes = await fetchWithTimeout(segUrl, { headers }, 10000);
-      if (!segRes.ok) {
-        throw new Error(`Segment ${i + idx} failed with status ${segRes.status}`);
-      }
-      const arrayBuf = await segRes.arrayBuffer();
-      results[i + idx] = Buffer.from(arrayBuf);
-    });
-    await Promise.all(batchPromises);
+    await Promise.all(
+      batch.map(async (segUrl, idx) => {
+        const segRes = await fetchWithTimeout(segUrl, { headers }, 10000);
+        if (!segRes.ok) {
+          throw new Error(`Segment ${i + idx} failed with status ${segRes.status}`);
+        }
+        results[i + idx] = Buffer.from(await segRes.arrayBuffer());
+      })
+    );
   }
   return Buffer.concat(results);
 }
@@ -373,7 +308,6 @@ function serveBufferWithRange(req, res, entry) {
     if (match) {
       let start = match[1] ? parseInt(match[1], 10) : 0;
       let end = match[2] ? parseInt(match[2], 10) : contentLength - 1;
-
       if (isNaN(start)) start = 0;
       if (isNaN(end) || end >= contentLength) end = contentLength - 1;
 
@@ -475,24 +409,24 @@ function formatTrackItem(item) {
 
 app.get('/', (req, res) => {
   cleanupExpiredCache();
-  const fallbackExp = parseJwtExpiryMs(runtimeTidalAuth);
+  const tidalJwtExp = parseJwtExpiryMs(runtimeTidalAuth);
   res.json({
     status: 'ok',
     service: 'tidal-dash-bridge',
     frontend: FRONTEND_URL,
     api: TIDAL_API,
     proxy: PROXY_HOST,
-    autoTokenReady: Boolean(activeProxyToken),
-    autoTokenValidUntil: proxyTokenExpiresAt ? new Date(proxyTokenExpiresAt).toISOString() : null,
+    proxyManifestTokenReady: Boolean(activeProxyToken),
+    proxyManifestTokenValidUntil: proxyTokenExpiresAt ? new Date(proxyTokenExpiresAt).toISOString() : null,
+    tidalSearchJwtValidUntil: tidalJwtExp ? new Date(tidalJwtExp).toISOString() : null,
     cachedTracks: dashCache.size,
     cacheUsedMB: Number((currentCacheBytes / (1024 * 1024)).toFixed(2)),
     cacheLimitMB: 100,
-    cacheTTLMin: 5,
-    fallbackTokenValidUntil: fallbackExp ? new Date(fallbackExp).toISOString() : null
+    cacheTTLMin: 5
   });
 });
 
-// Zero-restart hot update endpoint (sirf valid JWT accept karega)
+// Zero-restart hot update endpoint for Tidal Search JWT
 app.post('/admin/set-token', (req, res) => {
   const secret = process.env.ADMIN_SECRET;
   if (secret && req.headers['x-admin-secret'] !== secret) {
@@ -509,16 +443,13 @@ app.post('/admin/set-token', (req, res) => {
   }
 
   runtimeTidalAuth = `Bearer ${check.token}`;
-  activeProxyToken = check.token;
-  proxyTokenExpiresAt = check.expMs;
-
   return res.json({
     ok: true,
     validUntil: new Date(check.expMs).toISOString()
   });
 });
 
-// 1. Search Endpoint
+// 1. Search Endpoint (Sirf Tidal JWT token use karega)
 app.get('/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
   const countryCode = String(req.query.countryCode || 'US').trim() || 'US';
@@ -526,72 +457,39 @@ app.get('/search', async (req, res) => {
 
   if (!q) return res.json(debug ? { error: 'Query missing' } : []);
 
-  const debugLog = [];
   const tidalUrl = `${TIDAL_API}/search/tracks?query=${encodeURIComponent(q)}&limit=25&offset=0&countryCode=${encodeURIComponent(countryCode)}`;
-
-  const trySearchWithAuth = async (authHeader, label) => {
-    try {
-      const response = await fetchWithTimeout(tidalUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0',
-          'Authorization': authHeader,
-          'Referer': `${FRONTEND_URL}/`
-        }
-      }, 8000);
-
-      if (!response.ok) {
-        const errText = await response.text();
-        debugLog.push({ label, url: tidalUrl, status: response.status, error: errText.slice(0, 200) });
-        return { ok: false, status: response.status };
-      }
-
-      const data = await response.json();
-      const list = extractTrackList(data);
-      if (list.length > 0) {
-        return { ok: true, results: list.slice(0, 25).map(formatTrackItem) };
-      }
-      debugLog.push({ label, url: tidalUrl, status: response.status, error: 'Empty list returned' });
-      return { ok: false, status: response.status };
-    } catch (e) {
-      debugLog.push({ label, url: tidalUrl, error: String(e?.message || e) });
-      return { ok: false, status: 0 };
-    }
-  };
+  const jwtCheck = validateTidalJwt(runtimeTidalAuth);
+  if (!jwtCheck.valid) {
+    const errObj = { error: 'Tidal search JWT expired/invalid', reason: jwtCheck.reason };
+    console.error('[SEARCH]', errObj);
+    return res.status(401).json(debug ? errObj : []);
+  }
 
   try {
-    let autoToken = await getAutoToken(false);
-    if (autoToken) {
-      const attempt1 = await trySearchWithAuth(`Bearer ${autoToken}`, 'auto-token');
-      if (attempt1.ok) {
-        return res.json(debug ? { source: 'auto-token', count: attempt1.results.length, sample: attempt1.results[0] } : attempt1.results);
+    const response = await fetchWithTimeout(tidalUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0',
+        'Authorization': `Bearer ${jwtCheck.token}`,
+        'Referer': `${FRONTEND_URL}/`
       }
-      if (attempt1.status === 401) {
-        autoToken = await getAutoToken(true);
-        if (autoToken) {
-          const attempt2 = await trySearchWithAuth(`Bearer ${autoToken}`, 'auto-token-refreshed');
-          if (attempt2.ok) {
-            return res.json(debug ? { source: 'auto-token-refreshed', count: attempt2.results.length, sample: attempt2.results[0] } : attempt2.results);
-          }
-        }
-      }
+    }, 8000);
+
+    if (!response.ok) {
+      const errText = await response.text();
+      console.error(`[SEARCH] HTTP ${response.status}:`, errText.slice(0, 200));
+      return res.json(debug ? { query: q, status: response.status, error: errText.slice(0, 200) } : []);
     }
 
-    if (runtimeTidalAuth) {
-      const attempt3 = await trySearchWithAuth(runtimeTidalAuth, 'runtime-fallback');
-      if (attempt3.ok) {
-        return res.json(debug ? { source: 'runtime-fallback', count: attempt3.results.length, sample: attempt3.results[0] } : attempt3.results);
-      }
-    }
-
-    console.error('[SEARCH] All candidates failed:', JSON.stringify(debugLog));
-    return res.json(debug ? { query: q, failed: true, attempts: debugLog } : []);
+    const data = await response.json();
+    const list = extractTrackList(data).slice(0, 25).map(formatTrackItem);
+    return res.json(debug ? { source: 'tidal-jwt', count: list.length, sample: list[0] } : list);
   } catch (err) {
     console.error('[SEARCH] Exception:', err?.message || err);
-    return res.json(debug ? { query: q, error: String(err?.message || err), attempts: debugLog } : []);
+    return res.json(debug ? { query: q, error: String(err?.message || err) } : []);
   }
 });
 
-// 2. Stream Endpoint
+// 2. Stream Endpoint (hifi.odskyler.com/manifests + opaque proxy token)
 app.get('/play/:id', async (req, res) => {
   const id = String(req.params.id || '').trim();
   const targetUrl = String(req.query.url || '').trim();
@@ -601,9 +499,7 @@ app.get('/play/:id', async (req, res) => {
   try {
     if (id && !targetUrl) {
       const cached = getCachedDash(id);
-      if (cached) {
-        return serveBufferWithRange(req, res, cached);
-      }
+      if (cached) return serveBufferWithRange(req, res, cached);
     }
 
     if (id && !targetUrl && activeDownloads.has(id)) {
@@ -615,13 +511,13 @@ app.get('/play/:id', async (req, res) => {
     let meta = {};
 
     if (!streamInfo && id) {
-      const qualities = ['LOSSLESS', 'HI_RES_LOSSLESS'];
+      const qualities = ['HI_RES', 'LOSSLESS', 'HI_RES_LOSSLESS'];
 
-      // Step 1: hifi.odskyler.com/manifests
-      let proxyToken = await getAutoToken(false);
+      // Step 1: hifi.odskyler.com/manifests (opaque hex token ke saath)
+      let proxyToken = await getProxyToken(false);
       for (const q of qualities) {
         if (!proxyToken) {
-          debugLog.push({ url: `${PROXY_HOST}/token`, error: 'Valid JWT auto token unavailable' });
+          debugLog.push({ url: `${PROXY_HOST}/token`, error: 'Proxy token unavailable' });
           break;
         }
 
@@ -636,7 +532,7 @@ app.get('/play/:id', async (req, res) => {
           }, 8000);
 
           if (mRes.status === 401) {
-            proxyToken = await getAutoToken(true);
+            proxyToken = await getProxyToken(true);
             if (proxyToken) {
               mRes = await fetchWithTimeout(proxyManifestUrl, {
                 headers: {
@@ -687,10 +583,10 @@ app.get('/play/:id', async (req, res) => {
         }
       }
 
-      // Step 2: Fallback -> api.tidal.com
+      // Step 2: Fallback -> api.tidal.com (JWT ke saath)
       if (!streamInfo) {
         const candidates = [];
-        for (const q of qualities) {
+        for (const q of ['LOSSLESS', 'HI_RES_LOSSLESS']) {
           candidates.push(`${TIDAL_API}/tracks/${encodeURIComponent(id)}/playbackinfopostpaywall?audioquality=${q}&playbackmode=STREAM&assetpresentation=FULL`);
           candidates.push(`${FRONTEND_URL}/track/?id=${encodeURIComponent(id)}&quality=${q}`);
         }
@@ -716,8 +612,6 @@ app.get('/play/:id', async (req, res) => {
               meta = { ...parsed, codec: extracted.codec || parsed?.codec };
               streamInfo = extracted;
               break;
-            } else {
-              debugLog.push({ url: candidateUrl, status: infoRes.status, error: 'No direct URL or supported manifest' });
             }
           } catch (e) {
             debugLog.push({ url: candidateUrl, error: String(e?.message || e) });
