@@ -8,7 +8,7 @@ const FRONTEND_URL = 'https://tidal.odskyler.com';
 const TIDAL_API = 'https://api.tidal.com/v1';
 const PROXY_HOST = 'https://hifi.odskyler.com';
 
-// आपके Network टैब से मिला Authorization हेडर (Search और fallback के लिए)
+// आपके Network टैब से मिला Authorization हेडर (Fallback के लिए)
 const DEFAULT_TIDAL_AUTH =
   process.env.TIDAL_BEARER_TOKEN ||
   'Bearer eyJraWQiOiJ2OU1GbFhqWSIsImFsZyI6IkVTMjU2In0.eyJ0eXBlIjoibzJfYWNjZXNzIiwic2NvcGUiOiIiLCJnVmVyIjowLCJzVmVyIjowLCJjaWQiOjEzNTU3LCJhdCI6IklOVEVSTkFMIiwiZXhwIjoxNzk3NTA5MjE5LCJpc3MiOiJodHRwczovL2F1dGgudGlkYWwuY29tL3YxIn0.lRxiyRZahCB-EhtP-JNcJkuButqDH6J-Vj4QfuNyJAwkrviRLVPKLX5JOeteNWf2h28Gm04ApOqY593OMJRjVw';
@@ -199,6 +199,46 @@ function extractStreamInfo(parsed) {
   return null;
 }
 
+// अलग-अलग सर्च रिस्पॉन्स फ़ॉर्मेट से ट्रैक लिस्ट निकालने का हेल्पर
+function extractTrackList(data) {
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.items)) return data.items;
+  if (Array.isArray(data?.data?.items)) return data.data.items;
+  if (Array.isArray(data?.data)) return data.data;
+  if (Array.isArray(data?.tracks?.items)) return data.tracks.items;
+  if (Array.isArray(data?.data?.tracks?.items)) return data.data.tracks.items;
+  return [];
+}
+
+function formatTrackItem(item) {
+  const durationSec = Number(item.duration || (item.durationMs ? item.durationMs / 1000 : 0));
+  const detected = detectRealAudioFormat(
+    item.mimeType || item.contentType,
+    item.url || item.streamUrl,
+    item.codec || item.format,
+    item.audioQuality
+  );
+  const bitrateKbps = calculateRealBitrateKbps(item, Number(item.fileSize || 0), durationSec);
+  const artistsList = Array.isArray(item.artists) && item.artists.length > 0
+    ? item.artists.map((a) => (typeof a === 'string' ? a : a?.name)).filter(Boolean)
+    : item.artist?.name
+      ? [item.artist.name]
+      : ['Unknown Artist'];
+
+  return {
+    id: String(item.id),
+    title: String(item.title || 'Unknown Title'),
+    artists: artistsList,
+    album: item.album?.title || undefined,
+    durationMs: Math.round(durationSec * 1000),
+    artworkUrl: buildCoverUrl(item.album?.cover),
+    audioQuality: item.audioQuality || undefined,
+    format: detected.format,
+    mimeType: detected.mimeType,
+    bitrateKbps
+  };
+}
+
 app.get('/', (req, res) => {
   res.json({
     status: 'ok',
@@ -209,7 +249,7 @@ app.get('/', (req, res) => {
   });
 });
 
-// 1. Search Endpoint (Auto-Token + Fallback + Debug Logging के साथ)
+// 1. Search Endpoint (पहले hifi.odskyler.com प्रॉक्सी + ऑटो-टोकन, फिर api.tidal.com फ़ॉलबैक)
 app.get('/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
   const countryCode = String(req.query.countryCode || 'US').trim() || 'US';
@@ -217,102 +257,91 @@ app.get('/search', async (req, res) => {
 
   if (!q) return res.json(debug ? { error: 'Query missing' } : []);
 
-  const searchUrl = `${TIDAL_API}/search/tracks?query=${encodeURIComponent(q)}&limit=25&offset=0&countryCode=${encodeURIComponent(countryCode)}`;
-  const debugInfo = {
-    query: q,
-    searchUrl,
-    tokenSource: null,
-    status: null,
-    errorPreview: null
-  };
+  const debugLog = [];
 
   try {
-    // पहले DEFAULT_TIDAL_AUTH ट्राय करें; अगर फेल हो तो Auto-Token भी आज़माएँ
-    let authHeader = DEFAULT_TIDAL_AUTH;
-    debugInfo.tokenSource = 'DEFAULT_TIDAL_AUTH';
+    // Step 1: पहले hifi.odskyler.com के संभावित सर्च एंडपॉइंट्स पर Auto-Token के साथ ट्राय करें
+    let proxyToken = await getAutoToken();
+    const proxyCandidates = [
+      `${PROXY_HOST}/search/tracks?query=${encodeURIComponent(q)}&limit=25&offset=0&countryCode=${encodeURIComponent(countryCode)}`,
+      `${PROXY_HOST}/search?s=${encodeURIComponent(q)}`,
+      `${PROXY_HOST}/search?q=${encodeURIComponent(q)}&limit=25`
+    ];
 
-    console.log('[SEARCH] Requesting:', searchUrl, 'using', debugInfo.tokenSource);
+    for (const url of proxyCandidates) {
+      try {
+        const headers = {
+          'User-Agent': 'Mozilla/5.0',
+          'Referer': `${FRONTEND_URL}/`
+        };
+        if (proxyToken) headers['Authorization'] = `Bearer ${proxyToken}`;
 
-    let response = await fetch(searchUrl, {
+        let response = await fetch(url, { headers });
+
+        // 401 आने पर टोकन रिफ्रेश करके एक बार फिर ट्राय करें
+        if (response.status === 401) {
+          proxyToken = await getAutoToken(true);
+          if (proxyToken) {
+            headers['Authorization'] = `Bearer ${proxyToken}`;
+            response = await fetch(url, { headers });
+          }
+        }
+
+        if (!response.ok) {
+          const errText = await response.text();
+          debugLog.push({ url, status: response.status, error: errText.slice(0, 200) });
+          continue;
+        }
+
+        const data = await response.json();
+        const list = extractTrackList(data);
+        console.log('[SEARCH] Proxy hit:', url, 'Found:', list.length);
+
+        if (list.length > 0) {
+          const results = list.slice(0, 25).map(formatTrackItem);
+          if (debug) {
+            return res.json({ source: url, count: results.length, sample: results[0] });
+          }
+          return res.json(results);
+        } else {
+          debugLog.push({ url, status: response.status, error: 'Empty list returned' });
+        }
+      } catch (e) {
+        debugLog.push({ url, error: String(e?.message || e) });
+      }
+    }
+
+    // Step 2: Fallback -> असली api.tidal.com (DEFAULT_TIDAL_AUTH के साथ)
+    const tidalUrl = `${TIDAL_API}/search/tracks?query=${encodeURIComponent(q)}&limit=25&offset=0&countryCode=${encodeURIComponent(countryCode)}`;
+    const fallbackRes = await fetch(tidalUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0',
-        'Authorization': authHeader,
+        'Authorization': DEFAULT_TIDAL_AUTH,
         'Referer': `${FRONTEND_URL}/`
       }
     });
 
-    // अगर 401/403 आए, तो getAutoToken() से ताज़ा टोकन लेकर एक बार retry करें
-    if (response.status === 401 || response.status === 403) {
-      const autoToken = await getAutoToken(true);
-      if (autoToken) {
-        authHeader = `Bearer ${autoToken}`;
-        debugInfo.tokenSource = 'AUTO_TOKEN_REFRESHED';
-        console.log('[SEARCH] Retrying with refreshed Auto-Token...');
-        response = await fetch(searchUrl, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0',
-            'Authorization': authHeader,
-            'Referer': `${FRONTEND_URL}/`
-          }
-        });
+    if (fallbackRes.ok) {
+      const data = await fallbackRes.json();
+      const list = extractTrackList(data);
+      if (list.length > 0) {
+        const results = list.slice(0, 25).map(formatTrackItem);
+        if (debug) {
+          return res.json({ source: tidalUrl, count: results.length, sample: results[0] });
+        }
+        return res.json(results);
       }
+      debugLog.push({ url: tidalUrl, status: fallbackRes.status, error: 'Empty list returned' });
+    } else {
+      const errText = await fallbackRes.text();
+      debugLog.push({ url: tidalUrl, status: fallbackRes.status, error: errText.slice(0, 200) });
     }
 
-    debugInfo.status = response.status;
-
-    if (!response.ok) {
-      const errText = await response.text();
-      debugInfo.errorPreview = errText.slice(0, 500);
-      console.error('[SEARCH] Failed:', response.status, debugInfo.errorPreview);
-      return res.json(debug ? debugInfo : []);
-    }
-
-    const data = await response.json();
-    const list = Array.isArray(data?.items)
-      ? data.items
-      : Array.isArray(data)
-        ? data
-        : [];
-
-    console.log('[SEARCH] Success! Found items:', list.length);
-
-    const results = list.slice(0, 25).map((item) => {
-      const durationSec = Number(item.duration || (item.durationMs ? item.durationMs / 1000 : 0));
-      const detected = detectRealAudioFormat(
-        item.mimeType || item.contentType,
-        item.url || item.streamUrl,
-        item.codec || item.format,
-        item.audioQuality
-      );
-      const bitrateKbps = calculateRealBitrateKbps(item, Number(item.fileSize || 0), durationSec);
-      const artistsList = Array.isArray(item.artists) && item.artists.length > 0
-        ? item.artists.map((a) => (typeof a === 'string' ? a : a?.name)).filter(Boolean)
-        : item.artist?.name
-          ? [item.artist.name]
-          : ['Unknown Artist'];
-
-      return {
-        id: String(item.id),
-        title: String(item.title || 'Unknown Title'),
-        artists: artistsList,
-        album: item.album?.title || undefined,
-        durationMs: Math.round(durationSec * 1000),
-        artworkUrl: buildCoverUrl(item.album?.cover),
-        audioQuality: item.audioQuality || undefined,
-        format: detected.format,
-        mimeType: detected.mimeType,
-        bitrateKbps
-      };
-    });
-
-    if (debug) {
-      return res.json({ ...debugInfo, count: results.length, sample: results[0] || null });
-    }
-    return res.json(results);
+    console.error('[SEARCH] All candidates failed:', JSON.stringify(debugLog));
+    return res.json(debug ? { query: q, failed: true, attempts: debugLog } : []);
   } catch (err) {
     console.error('[SEARCH] Exception:', err?.message || err);
-    debugInfo.errorPreview = String(err?.message || err);
-    return res.json(debug ? debugInfo : []);
+    return res.json(debug ? { query: q, error: String(err?.message || err), attempts: debugLog } : []);
   }
 });
 
