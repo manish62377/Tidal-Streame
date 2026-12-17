@@ -209,23 +209,63 @@ app.get('/', (req, res) => {
   });
 });
 
-// 1. Search Endpoint (असली api.tidal.com/v1/search/tracks से डेटा लेकर)
+// 1. Search Endpoint (Auto-Token + Fallback + Debug Logging के साथ)
 app.get('/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
   const countryCode = String(req.query.countryCode || 'US').trim() || 'US';
-  if (!q) return res.json([]);
+  const debug = req.query.debug === '1';
+
+  if (!q) return res.json(debug ? { error: 'Query missing' } : []);
+
+  const searchUrl = `${TIDAL_API}/search/tracks?query=${encodeURIComponent(q)}&limit=25&offset=0&countryCode=${encodeURIComponent(countryCode)}`;
+  const debugInfo = {
+    query: q,
+    searchUrl,
+    tokenSource: null,
+    status: null,
+    errorPreview: null
+  };
 
   try {
-    const searchUrl = `${TIDAL_API}/search/tracks?query=${encodeURIComponent(q)}&limit=25&offset=0&countryCode=${encodeURIComponent(countryCode)}`;
-    const response = await fetch(searchUrl, {
+    // पहले DEFAULT_TIDAL_AUTH ट्राय करें; अगर फेल हो तो Auto-Token भी आज़माएँ
+    let authHeader = DEFAULT_TIDAL_AUTH;
+    debugInfo.tokenSource = 'DEFAULT_TIDAL_AUTH';
+
+    console.log('[SEARCH] Requesting:', searchUrl, 'using', debugInfo.tokenSource);
+
+    let response = await fetch(searchUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0',
-        'Authorization': DEFAULT_TIDAL_AUTH,
+        'Authorization': authHeader,
         'Referer': `${FRONTEND_URL}/`
       }
     });
 
-    if (!response.ok) return res.json([]);
+    // अगर 401/403 आए, तो getAutoToken() से ताज़ा टोकन लेकर एक बार retry करें
+    if (response.status === 401 || response.status === 403) {
+      const autoToken = await getAutoToken(true);
+      if (autoToken) {
+        authHeader = `Bearer ${autoToken}`;
+        debugInfo.tokenSource = 'AUTO_TOKEN_REFRESHED';
+        console.log('[SEARCH] Retrying with refreshed Auto-Token...');
+        response = await fetch(searchUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0',
+            'Authorization': authHeader,
+            'Referer': `${FRONTEND_URL}/`
+          }
+        });
+      }
+    }
+
+    debugInfo.status = response.status;
+
+    if (!response.ok) {
+      const errText = await response.text();
+      debugInfo.errorPreview = errText.slice(0, 500);
+      console.error('[SEARCH] Failed:', response.status, debugInfo.errorPreview);
+      return res.json(debug ? debugInfo : []);
+    }
 
     const data = await response.json();
     const list = Array.isArray(data?.items)
@@ -233,6 +273,8 @@ app.get('/search', async (req, res) => {
       : Array.isArray(data)
         ? data
         : [];
+
+    console.log('[SEARCH] Success! Found items:', list.length);
 
     const results = list.slice(0, 25).map((item) => {
       const durationSec = Number(item.duration || (item.durationMs ? item.durationMs / 1000 : 0));
@@ -263,9 +305,14 @@ app.get('/search', async (req, res) => {
       };
     });
 
+    if (debug) {
+      return res.json({ ...debugInfo, count: results.length, sample: results[0] || null });
+    }
     return res.json(results);
   } catch (err) {
-    return res.json([]);
+    console.error('[SEARCH] Exception:', err?.message || err);
+    debugInfo.errorPreview = String(err?.message || err);
+    return res.json(debug ? debugInfo : []);
   }
 });
 
