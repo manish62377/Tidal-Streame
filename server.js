@@ -8,11 +8,10 @@ const FRONTEND_URL = 'https://tidal.odskyler.com';
 const TIDAL_API = 'https://api.tidal.com/v1';
 const PROXY_HOST = 'https://hifi.odskyler.com';
 
-// Agar aapko tidal.odskyler.com ke DevTools -> Network mein JWT dene wala exact URL mil jaye,
-// to usko yahan ya Render Env variable TIDAL_JWT_SOURCE_URL mein daal dena.
+// Set TIDAL_JWT_SOURCE_URL in Render env if you have a URL that returns a fresh eyJ... JWT
 const TIDAL_JWT_SOURCE_URL = process.env.TIDAL_JWT_SOURCE_URL || '';
 
-// Working Tidal JWT fallback (Render env ya auto-fetch fail hone par kaam aayega)
+// Working Tidal JWT fallback
 const HARDCODED_TIDAL_JWT =
   'Bearer eyJraWQiOiJ2OU1GbFhqWSIsImFsZyI6IkVTMjU2In0.eyJ0eXBlIjoibzJfYWNjZXNzIiwic2NvcGUiOiIiLCJnVmVyIjowLCJzVmVyIjowLCJjaWQiOjEzNTU3LCJhdCI6IklOVEVSTkFMIiwiZXhwIjoxNzk3NTQxNzAxLCJpc3MiOiJodHRwczovL2F1dGgudGlkYWwuY29tL3YxIn0.iICubnNJAqQ3b1RUoQcq21mIeGpIE13dBW1A4JnSxnbx07KXh4gDzp0ZKxsrhk934VByzkR5PsaXMg3BoqNyvA';
 
@@ -54,7 +53,6 @@ function validateTidalJwt(token) {
   return { valid: true, token: raw, expMs: expMs > now ? expMs : now + 50 * 60 * 1000 };
 }
 
-// Smart Picker: Render Env aur Hardcoded mein se jo token valid aur zyada der tak chalne wala ho, wahi chunta hai
 function pickBestTidalJwt() {
   const envToken = process.env.TIDAL_BEARER_TOKEN || '';
   const envCheck = validateTidalJwt(envToken);
@@ -71,7 +69,7 @@ function pickBestTidalJwt() {
 let runtimeTidalAuth = pickBestTidalJwt();
 let pendingTidalJwtPromise = null;
 
-// Token 1: Tidal Search JWT (Auto-fetch if TIDAL_JWT_SOURCE_URL is set, otherwise smart fallback)
+// Token 1: Tidal Search JWT
 async function getTidalSearchJwt(forceRefresh = false) {
   if (!forceRefresh) {
     const check = validateTidalJwt(runtimeTidalAuth);
@@ -94,7 +92,7 @@ async function getTidalSearchJwt(forceRefresh = false) {
     try {
       const res = await fetchWithTimeout(TIDAL_JWT_SOURCE_URL, {
         headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': `${FRONTEND_URL}/` }
-      }, 8000);
+      }, 10000);
       if (!res.ok) return null;
 
       const text = await res.text();
@@ -118,7 +116,7 @@ async function getTidalSearchJwt(forceRefresh = false) {
   return pendingTidalJwtPromise;
 }
 
-// Token 2: hifi.odskyler.com Proxy Token (Sirf /manifests ke liye opaque hex token)
+// Token 2: hifi.odskyler.com Proxy Token (for /manifests)
 let activeProxyToken = process.env.HIFI_BEARER_TOKEN || null;
 let proxyTokenExpiresAt = activeProxyToken ? Date.now() + 9 * 60 * 1000 : 0;
 let pendingProxyTokenPromise = null;
@@ -139,7 +137,7 @@ async function getProxyToken(forceRefresh = false) {
           'Accept': 'application/json',
           'Referer': `${FRONTEND_URL}/`
         }
-      }, 8000);
+      }, 10000);
 
       if (!tokenRes.ok) {
         console.warn(`[PROXY-TOKEN] Upstream returned HTTP ${tokenRes.status}`);
@@ -171,8 +169,8 @@ async function getProxyToken(forceRefresh = false) {
 
 const dashCache = new Map();
 const activeDownloads = new Map();
-const MAX_CACHE_BYTES = 100 * 1024 * 1024;
-const CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_CACHE_BYTES = 100 * 1024 * 1024; // 100 MB
+const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 let currentCacheBytes = 0;
 
 function cleanupExpiredCache() {
@@ -215,7 +213,7 @@ function setCachedDash(id, entry) {
 
 setInterval(cleanupExpiredCache, 60 * 1000).unref();
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -326,13 +324,13 @@ function parseDashMpd(xml) {
   };
 }
 
-async function downloadAndCombineDashSegments(segmentUrls, headers, concurrency = 12) {
+async function downloadAndCombineDashSegments(segmentUrls, headers, concurrency = 20) {
   const results = new Array(segmentUrls.length);
   for (let i = 0; i < segmentUrls.length; i += concurrency) {
     const batch = segmentUrls.slice(i, i + concurrency);
     await Promise.all(
       batch.map(async (segUrl, idx) => {
-        const segRes = await fetchWithTimeout(segUrl, { headers }, 10000);
+        const segRes = await fetchWithTimeout(segUrl, { headers }, 20000);
         if (!segRes.ok) throw new Error(`Segment ${i + idx} failed with status ${segRes.status}`);
         results[i + idx] = Buffer.from(await segRes.arrayBuffer());
       })
@@ -345,6 +343,7 @@ function serveBufferWithRange(req, res, entry) {
   const { buffer, contentLength, mimeType, format, audioQuality, bitrateKbps } = entry;
   res.set('Content-Type', mimeType);
   res.set('Accept-Ranges', 'bytes');
+  res.set('Connection', 'keep-alive');
   res.set('Cache-Control', 'public, max-age=300');
   res.set('X-Audio-Format', format);
   if (audioQuality) res.set('X-Audio-Quality', String(audioQuality));
@@ -504,14 +503,14 @@ app.get('/search', async (req, res) => {
   try {
     let response = await fetchWithTimeout(tidalUrl, {
       headers: { 'User-Agent': 'Mozilla/5.0', 'Authorization': authHeader, 'Referer': `${FRONTEND_URL}/` }
-    }, 8000);
+    }, 10000);
 
     if (response.status === 401 && TIDAL_JWT_SOURCE_URL) {
       const refreshed = await getTidalSearchJwt(true);
       if (refreshed) {
         response = await fetchWithTimeout(tidalUrl, {
           headers: { 'User-Agent': 'Mozilla/5.0', 'Authorization': refreshed, 'Referer': `${FRONTEND_URL}/` }
-        }, 8000);
+        }, 10000);
       }
     }
 
@@ -550,26 +549,36 @@ app.get('/play/:id', async (req, res) => {
     let meta = {};
 
     if (!streamInfo && id) {
+      // Step 1: hifi.odskyler.com/manifests (LOSSLESS prioritized for speed & stability)
       let proxyToken = await getProxyToken(false);
-      for (const q of ['HI_RES', 'LOSSLESS', 'HI_RES_LOSSLESS']) {
+      for (const q of ['LOSSLESS', 'HI_RES', 'HI_RES_LOSSLESS']) {
         if (!proxyToken) break;
         const proxyManifestUrl = `${PROXY_HOST}/manifests?id=${encodeURIComponent(id)}&quality=${q}`;
         try {
           let mRes = await fetchWithTimeout(proxyManifestUrl, {
-            headers: { 'User-Agent': 'Mozilla/5.0', 'Authorization': `Bearer ${proxyToken}`, 'Referer': `${FRONTEND_URL}/` }
-          }, 8000);
+            headers: {
+              'User-Agent': 'Mozilla/5.0',
+              'Authorization': `Bearer ${proxyToken}`,
+              'Referer': `${FRONTEND_URL}/`
+            }
+          }, 12000);
 
           if (mRes.status === 401) {
             proxyToken = await getProxyToken(true);
             if (proxyToken) {
               mRes = await fetchWithTimeout(proxyManifestUrl, {
-                headers: { 'User-Agent': 'Mozilla/5.0', 'Authorization': `Bearer ${proxyToken}`, 'Referer': `${FRONTEND_URL}/` }
-              }, 8000);
+                headers: {
+                  'User-Agent': 'Mozilla/5.0',
+                  'Authorization': `Bearer ${proxyToken}`,
+                  'Referer': `${FRONTEND_URL}/`
+                }
+              }, 12000);
             }
           }
 
           if (!mRes.ok) {
-            debugLog.push({ url: proxyManifestUrl, status: mRes.status });
+            const errBody = await mRes.text().catch(() => '');
+            debugLog.push({ url: proxyManifestUrl, status: mRes.status, error: errBody.slice(0, 150) });
             continue;
           }
 
@@ -577,8 +586,11 @@ app.get('/play/:id', async (req, res) => {
           const mpdUri = manifestJson?.data?.attributes?.uri;
           const formats = manifestJson?.data?.attributes?.formats;
           if (mpdUri && /^https?:\/\//i.test(mpdUri)) {
-            const mpdRes = await fetchWithTimeout(mpdUri, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 8000);
-            if (!mpdRes.ok) continue;
+            const mpdRes = await fetchWithTimeout(mpdUri, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 12000);
+            if (!mpdRes.ok) {
+              debugLog.push({ url: mpdUri, status: mpdRes.status, error: 'MPD download failed' });
+              continue;
+            }
             const dashInfo = parseDashMpd(await mpdRes.text());
             if (dashInfo && dashInfo.segmentUrls.length > 0) {
               meta = { audioQuality: q, codec: dashInfo.codec || (Array.isArray(formats) ? formats[0] : '') };
@@ -591,19 +603,26 @@ app.get('/play/:id', async (req, res) => {
         }
       }
 
+      // Step 2: Fallback -> api.tidal.com (HTML-returning tidal.odskyler.com/track removed)
       if (!streamInfo) {
         const authHeader = await getTidalSearchJwt(false);
-        const candidates = [];
-        for (const q of ['LOSSLESS', 'HI_RES_LOSSLESS']) {
-          candidates.push(`${TIDAL_API}/tracks/${encodeURIComponent(id)}/playbackinfopostpaywall?audioquality=${q}&playbackmode=STREAM&assetpresentation=FULL`);
-          candidates.push(`${FRONTEND_URL}/track/?id=${encodeURIComponent(id)}&quality=${q}`);
-        }
-        for (const candidateUrl of candidates) {
+        for (const q of ['LOSSLESS', 'HI_RES_LOSSLESS', 'HIGH']) {
+          const candidateUrl = `${TIDAL_API}/tracks/${encodeURIComponent(id)}/playbackinfopostpaywall?audioquality=${q}&playbackmode=STREAM&assetpresentation=FULL`;
           try {
             const infoRes = await fetchWithTimeout(candidateUrl, {
-              headers: { 'User-Agent': 'Mozilla/5.0', 'Authorization': authHeader || runtimeTidalAuth, 'Referer': `${FRONTEND_URL}/` }
-            }, 8000);
-            if (!infoRes.ok) continue;
+              headers: {
+                'User-Agent': 'Mozilla/5.0',
+                'Authorization': authHeader || runtimeTidalAuth,
+                'Referer': `${FRONTEND_URL}/`
+              }
+            }, 12000);
+
+            if (!infoRes.ok) {
+              const errBody = await infoRes.text().catch(() => '');
+              debugLog.push({ url: candidateUrl, status: infoRes.status, error: errBody.slice(0, 150) });
+              continue;
+            }
+
             const parsed = await infoRes.json();
             const extracted = extractStreamInfo(parsed);
             if (extracted) {
@@ -622,11 +641,15 @@ app.get('/play/:id', async (req, res) => {
       return res.status(404).json({ error: 'High quality stream URL not available from upstream', id, debug: debugLog });
     }
 
-    const commonHeaders = { 'User-Agent': 'Mozilla/5.0', 'Referer': `${FRONTEND_URL}/` };
+    const commonHeaders = {
+      'User-Agent': 'Mozilla/5.0',
+      'Referer': `${FRONTEND_URL}/`,
+      'Connection': 'keep-alive'
+    };
 
     if (streamInfo.type === 'dash' && Array.isArray(streamInfo.segmentUrls) && streamInfo.segmentUrls.length > 0) {
       const downloadPromise = (async () => {
-        const combinedBuffer = await downloadAndCombineDashSegments(streamInfo.segmentUrls, commonHeaders, 12);
+        const combinedBuffer = await downloadAndCombineDashSegments(streamInfo.segmentUrls, commonHeaders, 20);
         const contentLength = combinedBuffer.length;
         const detected = detectRealAudioFormat('', streamInfo.segmentUrls[0], meta?.codec || meta?.audioQuality, meta?.audioQuality);
         const effectiveDuration = durationSecQuery > 0 ? durationSecQuery : (streamInfo.mpdDurationSec || 0);
@@ -651,7 +674,7 @@ app.get('/play/:id', async (req, res) => {
     }
 
     if (req.headers.range) commonHeaders.Range = req.headers.range;
-    const upstreamRes = await fetchWithTimeout(streamInfo.url, { headers: commonHeaders }, 15000);
+    const upstreamRes = await fetchWithTimeout(streamInfo.url, { headers: commonHeaders }, 45000);
     if (!upstreamRes.ok && upstreamRes.status !== 206) {
       return res.status(upstreamRes.status).send('Upstream stream error');
     }
@@ -663,6 +686,7 @@ app.get('/play/:id', async (req, res) => {
 
     res.status(upstreamRes.status);
     res.set('Content-Type', detected.mimeType);
+    res.set('Connection', 'keep-alive');
     res.set('X-Audio-Format', detected.format);
     if (meta?.audioQuality) res.set('X-Audio-Quality', String(meta.audioQuality));
     if (realBitrateKbps > 0) res.set('X-Audio-Bitrate-Kbps', String(realBitrateKbps));
