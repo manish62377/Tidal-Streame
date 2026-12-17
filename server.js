@@ -11,43 +11,47 @@ const PROXY_HOST = 'https://hifi.odskyler.com';
 app.use(cors());
 app.use(express.json());
 
-// Fallback Tidal Search Auth (env या आखिरी वर्किंग टोकन)
+// Fallback Tidal Search Auth
 let runtimeTidalAuth =
   process.env.TIDAL_BEARER_TOKEN ||
   'Bearer eyJraWQiOiJ2OU1GbFhqWSIsImFsZyI6IkVTMjU2In0.eyJ0eXBlIjoibzJfYWNjZXNzIiwic2NvcGUiOiIiLCJnVmVyIjowLCJzVmVyIjowLCJjaWQiOjEzNTU3LCJhdCI6IklOVEVSTkFMIiwiZXhwIjoxNzk3NTI2MDg4LCJpc3MiOiJodHRwczovL2F1dGgudGlkYWwuY29tL3YxIn0.B_W35i9LIKkv_r2htOHkTUc51bB5Stm09ySkidrpY7WnLELcSHLd0TVfO6vXqeu_rnH1BBm-o-E9lu0g6Nw8EQ';
 
-// इन-मेमोरी ऑटो-टोकन स्टोर (hifi.odskyler.com/token के लिए)
 let activeProxyToken = process.env.HIFI_BEARER_TOKEN || null;
 let proxyTokenExpiresAt = activeProxyToken ? Date.now() + 55 * 60 * 1000 : 0;
 
-// In-Memory DASH Combined Cache (Render 512MB RAM के लिए 100MB की सुरक्षित लिमिट)
-const dashCache = new Map(); // key: trackId -> { buffer, contentLength, mimeType, format, audioQuality, bitrateKbps, expiresAt }
-const MAX_CACHE_BYTES = 100 * 1024 * 1024; // 100 MB अधिकतम
-const CACHE_TTL_MS = 15 * 60 * 1000;       // 15 मिनट
+// In-Memory Cache: 100 MB limit (Render 512MB RAM ke liye safe) + 5 Minute TTL
+const dashCache = new Map();
+const activeDownloads = new Map(); // Duplicate download rokne ke liye (Probe + Play ek hi baar download hoga)
+const MAX_CACHE_BYTES = 100 * 1024 * 1024; // 100 MB
+const CACHE_TTL_MS = 5 * 60 * 1000;        // 5 Minute
 let currentCacheBytes = 0;
 
+function cleanupExpiredCache() {
+  const now = Date.now();
+  for (const [key, entry] of dashCache.entries()) {
+    if (now > entry.expiresAt) {
+      currentCacheBytes -= entry.contentLength;
+      dashCache.delete(key);
+    }
+  }
+}
+
 function getCachedDash(id) {
+  cleanupExpiredCache();
   const entry = dashCache.get(id);
   if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
-    currentCacheBytes -= entry.contentLength;
-    dashCache.delete(id);
-    return null;
-  }
   return entry;
 }
 
 function setCachedDash(id, entry) {
-  // अगर कोई एक ही गाना 100MB से बड़ा हो, तो उसे कैश न करें
+  cleanupExpiredCache();
   if (entry.contentLength > MAX_CACHE_BYTES) return;
 
-  // अगर यही गाना पहले से कैश में है तो पुराना साइज घटा दें
   if (dashCache.has(id)) {
     currentCacheBytes -= dashCache.get(id).contentLength;
     dashCache.delete(id);
   }
 
-  // जब तक जगह न बन जाए, सबसे पुराने गाने हटाते जाएं (FIFO)
   while (currentCacheBytes + entry.contentLength > MAX_CACHE_BYTES && dashCache.size > 0) {
     const oldestKey = dashCache.keys().next().value;
     const oldestEntry = dashCache.get(oldestKey);
@@ -59,7 +63,9 @@ function setCachedDash(id, entry) {
   currentCacheBytes += entry.contentLength;
 }
 
-// JWT से exp निकालने का हेल्पर
+// Regular background cleanup har 60 second mein taaki RAM hamesha free rahe
+setInterval(cleanupExpiredCache, 60 * 1000).unref();
+
 function parseJwtExpiryMs(authHeaderOrToken) {
   try {
     const raw = String(authHeaderOrToken || '').replace(/^Bearer\s+/i, '').trim();
@@ -72,31 +78,19 @@ function parseJwtExpiryMs(authHeaderOrToken) {
   }
 }
 
-// hifi.odskyler.com/token से ताज़ा Bearer टोकन ऑटो-फेच/रिफ्रेश
 async function getAutoToken(forceRefresh = false) {
   const now = Date.now();
   if (!forceRefresh && activeProxyToken && now < proxyTokenExpiresAt - 60000) {
     return activeProxyToken;
   }
-
   try {
     const tokenRes = await fetch(`${PROXY_HOST}/token`, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0',
-        'Referer': `${FRONTEND_URL}/`
-      }
+      headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': `${FRONTEND_URL}/` }
     });
-
     if (!tokenRes.ok) return null;
-
     const tokenData = await tokenRes.json();
     const fetchedToken =
-      tokenData?.access_token ||
-      tokenData?.token ||
-      tokenData?.data?.token ||
-      tokenData?.data?.access_token ||
-      null;
-
+      tokenData?.access_token || tokenData?.token || tokenData?.data?.token || tokenData?.data?.access_token || null;
     if (fetchedToken) {
       activeProxyToken = String(fetchedToken).replace(/^Bearer\s+/i, '').trim();
       const jwtExp = parseJwtExpiryMs(activeProxyToken);
@@ -136,7 +130,6 @@ function detectRealAudioFormat(rawContentType, url = '', fallbackCodec = '', aud
   if (qual.includes('lossless') || qual.includes('hires') || qual.includes('hi_res')) {
     return { format: 'FLAC', mimeType: 'audio/flac' };
   }
-
   return { format: 'M4A', mimeType: 'audio/mp4' };
 }
 
@@ -147,9 +140,7 @@ function calculateRealBitrateKbps(itemOrMeta, contentLengthBytes, durationSec) {
       itemOrMeta?.audioBitrate ||
       (itemOrMeta?.bps ? itemOrMeta.bps / 1000 : 0)
   );
-  if (apiBitrate > 0) {
-    return Math.round(apiBitrate > 10000 ? apiBitrate / 1000 : apiBitrate);
-  }
+  if (apiBitrate > 0) return Math.round(apiBitrate > 10000 ? apiBitrate / 1000 : apiBitrate);
   if (contentLengthBytes > 0 && durationSec > 0) {
     return Math.round((contentLengthBytes * 8) / (durationSec * 1000));
   }
@@ -158,18 +149,13 @@ function calculateRealBitrateKbps(itemOrMeta, contentLengthBytes, durationSec) {
 
 function buildCoverUrl(coverId) {
   if (!coverId || typeof coverId !== 'string') return undefined;
-  const slug = coverId.replace(/-/g, '/');
-  return `https://resources.tidal.com/images/${slug}/640x640.jpg`;
+  return `https://resources.tidal.com/images/${coverId.replace(/-/g, '/')}/640x640.jpg`;
 }
 
-// MPD से duration (seconds) निकालने का हेल्पर
 function parseMpdDurationSec(xml) {
   const match = xml.match(/mediaPresentationDuration="PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?"/i);
   if (!match) return 0;
-  const hours = Number(match[1] || 0);
-  const mins = Number(match[2] || 0);
-  const secs = Number(match[3] || 0);
-  return hours * 3600 + mins * 60 + secs;
+  return Number(match[1] || 0) * 3600 + Number(match[2] || 0) * 60 + Number(match[3] || 0);
 }
 
 function parseDashMpd(xml) {
@@ -182,13 +168,9 @@ function parseDashMpd(xml) {
   const mediaMatch = tag.match(/media="([^"]+)"/i);
   const startNumMatch = tag.match(/startNumber="(\d+)"/i);
   const codecMatch = cleanXml.match(/codecs="([^"]+)"/i);
-
   if (!initMatch || !mediaMatch) return null;
 
-  const initUrl = initMatch[1];
-  const mediaTemplate = mediaMatch[1];
   const startNumber = startNumMatch ? parseInt(startNumMatch[1], 10) : 1;
-
   let totalSegments = 0;
   const timelineMatch = cleanXml.match(/<SegmentTimeline[^>]*>([\s\S]*?)<\/SegmentTimeline>/i);
   if (timelineMatch) {
@@ -199,13 +181,11 @@ function parseDashMpd(xml) {
       totalSegments += repeat >= 0 ? repeat + 1 : 1;
     }
   }
-
   if (totalSegments <= 0) return null;
 
-  const segmentUrls = [initUrl];
+  const segmentUrls = [initMatch[1]];
   for (let i = 0; i < totalSegments; i++) {
-    const num = startNumber + i;
-    segmentUrls.push(mediaTemplate.replace(/\$Number\$/g, String(num)));
+    segmentUrls.push(mediaMatch[1].replace(/\$Number\$/g, String(startNumber + i)));
   }
 
   return {
@@ -216,34 +196,33 @@ function parseDashMpd(xml) {
   };
 }
 
-// सारे DASH सेगमेंट्स को एक साथ बैच में तेज़ी से डाउनलोड कर एक Buffer में कंबाइन करें
-async function downloadAndCombineDashSegments(segmentUrls, headers, concurrency = 6) {
+// High-speed Parallel Downloader (12 segments ek sath, non-blocking async I/O)
+async function downloadAndCombineDashSegments(segmentUrls, headers, concurrency = 12) {
   const results = new Array(segmentUrls.length);
   for (let i = 0; i < segmentUrls.length; i += concurrency) {
     const batch = segmentUrls.slice(i, i + concurrency);
-    const batchPromises = batch.map(async (segUrl, idx) => {
-      const segRes = await fetch(segUrl, { headers });
-      if (!segRes.ok) {
-        throw new Error(`Segment ${i + idx} failed with status ${segRes.status}`);
-      }
-      const arrayBuf = await segRes.arrayBuffer();
-      results[i + idx] = Buffer.from(arrayBuf);
-    });
-    await Promise.all(batchPromises);
+    await Promise.all(
+      batch.map(async (segUrl, idx) => {
+        const segRes = await fetch(segUrl, { headers });
+        if (!segRes.ok) throw new Error(`Segment ${i + idx} failed: ${segRes.status}`);
+        results[i + idx] = Buffer.from(await segRes.arrayBuffer());
+      })
+    );
   }
   return Buffer.concat(results);
 }
 
-// HTTP Range header पार्स करके Buffer से 206 Partial Content या 200 भेजने वाला हेल्पर
+// Instant One-Click Range Seeking Helper (206 Partial Content)
 function serveBufferWithRange(req, res, entry) {
   const { buffer, contentLength, mimeType, format, audioQuality, bitrateKbps } = entry;
 
   res.set('Content-Type', mimeType);
   res.set('Accept-Ranges', 'bytes');
+  res.set('Cache-Control', 'public, max-age=300');
   res.set('X-Audio-Format', format);
   if (audioQuality) res.set('X-Audio-Quality', String(audioQuality));
   if (bitrateKbps > 0) res.set('X-Audio-Bitrate-Kbps', String(bitrateKbps));
-  res.set('X-Stream-Mode', 'DASH-Combined-Range');
+  res.set('X-Stream-Mode', 'DASH-Combined-5m-Cache');
 
   const rangeHeader = req.headers.range;
   if (rangeHeader) {
@@ -251,7 +230,6 @@ function serveBufferWithRange(req, res, entry) {
     if (match) {
       let start = match[1] ? parseInt(match[1], 10) : 0;
       let end = match[2] ? parseInt(match[2], 10) : contentLength - 1;
-
       if (isNaN(start)) start = 0;
       if (isNaN(end) || end >= contentLength) end = contentLength - 1;
 
@@ -276,15 +254,11 @@ function serveBufferWithRange(req, res, entry) {
 
 function extractStreamInfo(parsed) {
   const direct = parsed?.OriginalTrackUrl || parsed?.url || parsed?.streamUrl || '';
-  if (direct && /^https?:\/\//i.test(direct)) {
-    return { type: 'direct', url: direct, codec: parsed?.codec || '' };
-  }
+  if (direct && /^https?:\/\//i.test(direct)) return { type: 'direct', url: direct, codec: parsed?.codec || '' };
 
   if (parsed?.manifest && typeof parsed.manifest === 'string') {
     const rawManifest = parsed.manifest.trim();
-    if (/^https?:\/\//i.test(rawManifest)) {
-      return { type: 'direct', url: rawManifest, codec: parsed?.codec || '' };
-    }
+    if (/^https?:\/\//i.test(rawManifest)) return { type: 'direct', url: rawManifest, codec: parsed?.codec || '' };
     try {
       const decoded = Buffer.from(rawManifest, 'base64').toString('utf8').trim();
       if (decoded.startsWith('{')) {
@@ -296,18 +270,10 @@ function extractStreamInfo(parsed) {
       }
       if (decoded.includes('<MPD') || decoded.includes('<SegmentTemplate')) {
         const dashInfo = parseDashMpd(decoded);
-        if (dashInfo) {
-          return {
-            type: 'dash',
-            segmentUrls: dashInfo.segmentUrls,
-            codec: dashInfo.codec || parsed?.codec || '',
-            mpdDurationSec: dashInfo.mpdDurationSec || 0
-          };
-        }
+        if (dashInfo) return { ...dashInfo, codec: dashInfo.codec || parsed?.codec || '' };
       }
     } catch (_) {}
   }
-
   return null;
 }
 
@@ -352,297 +318,180 @@ function formatTrackItem(item) {
 }
 
 app.get('/', (req, res) => {
+  cleanupExpiredCache();
   const fallbackExp = parseJwtExpiryMs(runtimeTidalAuth);
   res.json({
     status: 'ok',
     service: 'tidal-dash-bridge',
-    frontend: FRONTEND_URL,
-    api: TIDAL_API,
-    proxy: PROXY_HOST,
     autoTokenReady: Boolean(activeProxyToken),
     cachedTracks: dashCache.size,
     cacheUsedMB: Number((currentCacheBytes / (1024 * 1024)).toFixed(2)),
+    cacheLimitMB: 100,
+    cacheTTLMin: 5,
     fallbackTokenValidUntil: fallbackExp ? new Date(fallbackExp).toISOString() : null
   });
 });
 
-// Zero-restart hot update endpoint
-app.post('/admin/set-token', (req, res) => {
-  const secret = process.env.ADMIN_SECRET;
-  if (secret && req.headers['x-admin-secret'] !== secret) {
-    return res.status(403).json({ error: 'Invalid admin secret' });
-  }
-  const incoming = String(req.body?.token || req.body?.authorization || '').trim();
-  if (!incoming) {
-    return res.status(400).json({ error: 'Missing token in JSON body' });
-  }
-  runtimeTidalAuth = /^Bearer\s+/i.test(incoming) ? incoming : `Bearer ${incoming}`;
-  const expMs = parseJwtExpiryMs(runtimeTidalAuth);
-  return res.json({
-    ok: true,
-    validUntil: expMs ? new Date(expMs).toISOString() : 'unknown'
-  });
-});
-
-// 1. Search Endpoint
 app.get('/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
   const countryCode = String(req.query.countryCode || 'US').trim() || 'US';
-  const debug = req.query.debug === '1';
+  if (!q) return res.json([]);
 
-  if (!q) return res.json(debug ? { error: 'Query missing' } : []);
-
-  const debugLog = [];
   const tidalUrl = `${TIDAL_API}/search/tracks?query=${encodeURIComponent(q)}&limit=25&offset=0&countryCode=${encodeURIComponent(countryCode)}`;
-
-  const trySearchWithAuth = async (authHeader, label) => {
-    try {
-      const response = await fetch(tidalUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0',
-          'Authorization': authHeader,
-          'Referer': `${FRONTEND_URL}/`
-        }
-      });
-
-      if (!response.ok) {
-        const errText = await response.text();
-        debugLog.push({ label, url: tidalUrl, status: response.status, error: errText.slice(0, 200) });
-        return { ok: false, status: response.status };
-      }
-
-      const data = await response.json();
-      const list = extractTrackList(data);
-      if (list.length > 0) {
-        return { ok: true, results: list.slice(0, 25).map(formatTrackItem) };
-      }
-      debugLog.push({ label, url: tidalUrl, status: response.status, error: 'Empty list returned' });
-      return { ok: false, status: response.status };
-    } catch (e) {
-      debugLog.push({ label, url: tidalUrl, error: String(e?.message || e) });
-      return { ok: false, status: 0 };
-    }
+  const trySearch = async (authHeader) => {
+    const r = await fetch(tidalUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0', 'Authorization': authHeader, 'Referer': `${FRONTEND_URL}/` }
+    });
+    if (!r.ok) return { ok: false, status: r.status };
+    const list = extractTrackList(await r.json());
+    return list.length > 0 ? { ok: true, results: list.slice(0, 25).map(formatTrackItem) } : { ok: false, status: r.status };
   };
 
   try {
-    let autoToken = await getAutoToken(false);
-    if (autoToken) {
-      const attempt1 = await trySearchWithAuth(`Bearer ${autoToken}`, 'auto-token');
-      if (attempt1.ok) {
-        return res.json(debug ? { source: 'auto-token', count: attempt1.results.length, sample: attempt1.results[0] } : attempt1.results);
-      }
-      if (attempt1.status === 401) {
-        autoToken = await getAutoToken(true);
-        if (autoToken) {
-          const attempt2 = await trySearchWithAuth(`Bearer ${autoToken}`, 'auto-token-refreshed');
-          if (attempt2.ok) {
-            return res.json(debug ? { source: 'auto-token-refreshed', count: attempt2.results.length, sample: attempt2.results[0] } : attempt2.results);
-          }
+    let token = await getAutoToken(false);
+    if (token) {
+      let a = await trySearch(`Bearer ${token}`);
+      if (a.ok) return res.json(a.results);
+      if (a.status === 401) {
+        token = await getAutoToken(true);
+        if (token) {
+          a = await trySearch(`Bearer ${token}`);
+          if (a.ok) return res.json(a.results);
         }
       }
     }
-
     if (runtimeTidalAuth) {
-      const attempt3 = await trySearchWithAuth(runtimeTidalAuth, 'runtime-fallback');
-      if (attempt3.ok) {
-        return res.json(debug ? { source: 'runtime-fallback', count: attempt3.results.length, sample: attempt3.results[0] } : attempt3.results);
-      }
+      const a = await trySearch(runtimeTidalAuth);
+      if (a.ok) return res.json(a.results);
     }
-
-    console.error('[SEARCH] All candidates failed:', JSON.stringify(debugLog));
-    return res.json(debug ? { query: q, failed: true, attempts: debugLog } : []);
+    return res.json([]);
   } catch (err) {
-    console.error('[SEARCH] Exception:', err?.message || err);
-    return res.json(debug ? { query: q, error: String(err?.message || err), attempts: debugLog } : []);
+    return res.json([]);
   }
 });
 
-// 2. Stream Endpoint (Unified DASH Buffer + Range Seeking + Real Content-Length & Bitrate)
+// Stream Endpoint with In-Flight Deduplication + High-Speed 12x Parallel Combining
 app.get('/play/:id', async (req, res) => {
   const id = String(req.params.id || '').trim();
   const targetUrl = String(req.query.url || '').trim();
   const durationSecQuery = Number(req.query.durationSec || 0);
-  const debugLog = [];
 
   try {
-    // 0. अगर पहले से कैश में कंबाइंड फाइल मौजूद है तो तुरंत सर्व करें (Zero-latency Seek!)
+    // 1. Agar pehle se cache mein hai -> instant seek
     if (id && !targetUrl) {
       const cached = getCachedDash(id);
-      if (cached) {
-        return serveBufferWithRange(req, res, cached);
-      }
+      if (cached) return serveBufferWithRange(req, res, cached);
+    }
+
+    // 2. Agar yehi gaana abhi download/combine ho raha hai -> usi promise ka wait karo
+    if (id && !targetUrl && activeDownloads.has(id)) {
+      const entry = await activeDownloads.get(id);
+      return serveBufferWithRange(req, res, entry);
     }
 
     let streamInfo = targetUrl ? { type: 'direct', url: targetUrl, codec: '' } : null;
     let meta = {};
 
     if (!streamInfo && id) {
-      const qualities = ['HI_RES_LOSSLESS', 'LOSSLESS'];
-
-      // Step 1: hifi.odskyler.com/manifests
+      const qualities = ['LOSSLESS', 'HI_RES_LOSSLESS'];
       let proxyToken = await getAutoToken(false);
+
       for (const q of qualities) {
-        if (!proxyToken) {
-          debugLog.push({ url: `${PROXY_HOST}/token`, error: 'Auto token unavailable' });
-          break;
-        }
-
-        const proxyManifestUrl = `${PROXY_HOST}/manifests?id=${encodeURIComponent(id)}&quality=${q}`;
+        if (!proxyToken) break;
+        const mUrl = `${PROXY_HOST}/manifests?id=${encodeURIComponent(id)}&quality=${q}`;
         try {
-          let mRes = await fetch(proxyManifestUrl, {
-            headers: {
-              'User-Agent': 'Mozilla/5.0',
-              'Authorization': `Bearer ${proxyToken}`,
-              'Referer': `${FRONTEND_URL}/`
-            }
+          let mRes = await fetch(mUrl, {
+            headers: { 'User-Agent': 'Mozilla/5.0', 'Authorization': `Bearer ${proxyToken}`, 'Referer': `${FRONTEND_URL}/` }
           });
-
           if (mRes.status === 401) {
             proxyToken = await getAutoToken(true);
             if (proxyToken) {
-              mRes = await fetch(proxyManifestUrl, {
-                headers: {
-                  'User-Agent': 'Mozilla/5.0',
-                  'Authorization': `Bearer ${proxyToken}`,
-                  'Referer': `${FRONTEND_URL}/`
-                }
+              mRes = await fetch(mUrl, {
+                headers: { 'User-Agent': 'Mozilla/5.0', 'Authorization': `Bearer ${proxyToken}`, 'Referer': `${FRONTEND_URL}/` }
               });
             }
           }
+          if (!mRes.ok) continue;
 
-          if (!mRes.ok) {
-            debugLog.push({ url: proxyManifestUrl, status: mRes.status });
-            continue;
-          }
-
-          const manifestJson = await mRes.json();
-          const mpdUri = manifestJson?.data?.attributes?.uri;
-          const formats = manifestJson?.data?.attributes?.formats;
-
+          const mJson = await mRes.json();
+          const mpdUri = mJson?.data?.attributes?.uri;
           if (mpdUri && /^https?:\/\//i.test(mpdUri)) {
-            const mpdRes = await fetch(mpdUri, {
-              headers: { 'User-Agent': 'Mozilla/5.0' }
-            });
-
-            if (!mpdRes.ok) {
-              debugLog.push({ url: mpdUri, status: mpdRes.status, error: 'MPD download failed' });
-              continue;
-            }
-
-            const mpdText = await mpdRes.text();
-            const dashInfo = parseDashMpd(mpdText);
+            const mpdRes = await fetch(mpdUri, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+            if (!mpdRes.ok) continue;
+            const dashInfo = parseDashMpd(await mpdRes.text());
             if (dashInfo && dashInfo.segmentUrls.length > 0) {
-              meta = {
-                audioQuality: q,
-                codec: dashInfo.codec || (Array.isArray(formats) ? formats[0] : '')
-              };
+              meta = { audioQuality: q, codec: dashInfo.codec };
               streamInfo = dashInfo;
               break;
-            } else {
-              debugLog.push({ url: mpdUri, error: 'Failed to parse MPD XML' });
             }
-          } else {
-            debugLog.push({ url: proxyManifestUrl, error: 'No data.attributes.uri in response' });
           }
-        } catch (e) {
-          debugLog.push({ url: proxyManifestUrl, error: String(e?.message || e) });
-        }
+        } catch (_) {}
       }
 
-      // Step 2: Fallback -> api.tidal.com
       if (!streamInfo) {
-        const candidates = [];
         for (const q of qualities) {
-          candidates.push(`${TIDAL_API}/tracks/${encodeURIComponent(id)}/playbackinfopostpaywall?audioquality=${q}&playbackmode=STREAM&assetpresentation=FULL`);
-          candidates.push(`${FRONTEND_URL}/track/?id=${encodeURIComponent(id)}&quality=${q}`);
-        }
-
-        for (const candidateUrl of candidates) {
-          try {
-            const infoRes = await fetch(candidateUrl, {
-              headers: {
-                'User-Agent': 'Mozilla/5.0',
-                'Authorization': runtimeTidalAuth,
-                'Referer': `${FRONTEND_URL}/`
+          for (const u of [
+            `${TIDAL_API}/tracks/${encodeURIComponent(id)}/playbackinfopostpaywall?audioquality=${q}&playbackmode=STREAM&assetpresentation=FULL`,
+            `${FRONTEND_URL}/track/?id=${encodeURIComponent(id)}&quality=${q}`
+          ]) {
+            try {
+              const infoRes = await fetch(u, {
+                headers: { 'User-Agent': 'Mozilla/5.0', 'Authorization': runtimeTidalAuth, 'Referer': `${FRONTEND_URL}/` }
+              });
+              if (!infoRes.ok) continue;
+              const parsed = await infoRes.json();
+              const extracted = extractStreamInfo(parsed);
+              if (extracted) {
+                meta = { ...parsed, codec: extracted.codec || parsed?.codec };
+                streamInfo = extracted;
+                break;
               }
-            });
-
-            if (!infoRes.ok) {
-              debugLog.push({ url: candidateUrl, status: infoRes.status });
-              continue;
-            }
-
-            const parsed = await infoRes.json();
-            const extracted = extractStreamInfo(parsed);
-            if (extracted) {
-              meta = { ...parsed, codec: extracted.codec || parsed?.codec };
-              streamInfo = extracted;
-              break;
-            } else {
-              debugLog.push({ url: candidateUrl, status: infoRes.status, error: 'No direct URL or supported manifest' });
-            }
-          } catch (e) {
-            debugLog.push({ url: candidateUrl, error: String(e?.message || e) });
+            } catch (_) {}
           }
+          if (streamInfo) break;
         }
       }
     }
 
-    if (!streamInfo) {
-      return res.status(404).json({
-        error: 'High quality stream URL not available from upstream',
-        id,
-        debug: debugLog
-      });
+    if (!streamInfo) return res.status(404).json({ error: 'Stream not available', id });
+
+    const commonHeaders = { 'User-Agent': 'Mozilla/5.0', 'Referer': `${FRONTEND_URL}/` };
+
+    if (streamInfo.type === 'dash' && streamInfo.segmentUrls.length > 0) {
+      const downloadPromise = (async () => {
+        const combinedBuffer = await downloadAndCombineDashSegments(streamInfo.segmentUrls, commonHeaders, 12);
+        const contentLength = combinedBuffer.length;
+        const detected = detectRealAudioFormat('', streamInfo.segmentUrls[0], meta?.codec || meta?.audioQuality, meta?.audioQuality);
+        const effectiveDuration = durationSecQuery > 0 ? durationSecQuery : (streamInfo.mpdDurationSec || 0);
+        const realBitrateKbps = calculateRealBitrateKbps(meta, contentLength, effectiveDuration);
+
+        const entry = {
+          buffer: combinedBuffer,
+          contentLength,
+          mimeType: detected.mimeType,
+          format: detected.format,
+          audioQuality: meta?.audioQuality || '',
+          bitrateKbps: realBitrateKbps
+        };
+        if (id) setCachedDash(id, entry);
+        return entry;
+      })();
+
+      activeDownloads.set(id, downloadPromise);
+      try {
+        const entry = await downloadPromise;
+        return serveBufferWithRange(req, res, entry);
+      } finally {
+        activeDownloads.delete(id);
+      }
     }
 
-    const commonHeaders = {
-      'User-Agent': 'Mozilla/5.0',
-      'Referer': `${FRONTEND_URL}/`
-    };
-
-    // DASH -> सारे सेगमेंट्स एक साथ कंबाइन करें, फिर Range + Content-Length + Bitrate के साथ सर्व करें
-    if (streamInfo.type === 'dash' && Array.isArray(streamInfo.segmentUrls) && streamInfo.segmentUrls.length > 0) {
-      const combinedBuffer = await downloadAndCombineDashSegments(streamInfo.segmentUrls, commonHeaders, 6);
-      const contentLength = combinedBuffer.length;
-      const detected = detectRealAudioFormat(
-        '',
-        streamInfo.segmentUrls[0],
-        meta?.codec || meta?.audioQuality,
-        meta?.audioQuality
-      );
-      const effectiveDuration = durationSecQuery > 0 ? durationSecQuery : (streamInfo.mpdDurationSec || 0);
-      const realBitrateKbps = calculateRealBitrateKbps(meta, contentLength, effectiveDuration);
-
-      const cacheEntry = {
-        buffer: combinedBuffer,
-        contentLength,
-        mimeType: detected.mimeType,
-        format: detected.format,
-        audioQuality: meta?.audioQuality || '',
-        bitrateKbps: realBitrateKbps
-      };
-
-      if (id) setCachedDash(id, cacheEntry);
-      return serveBufferWithRange(req, res, cacheEntry);
-    }
-
-    // Direct Stream (Range passthrough के साथ)
     if (req.headers.range) commonHeaders.Range = req.headers.range;
-
     const upstreamRes = await fetch(streamInfo.url, { headers: commonHeaders });
-    if (!upstreamRes.ok && upstreamRes.status !== 206) {
-      return res.status(upstreamRes.status).send('Upstream stream error');
-    }
+    if (!upstreamRes.ok && upstreamRes.status !== 206) return res.status(upstreamRes.status).send('Upstream error');
 
-    const rawType = upstreamRes.headers.get('content-type');
     const contentLength = Number(upstreamRes.headers.get('content-length') || 0);
-    const detected = detectRealAudioFormat(
-      rawType,
-      streamInfo.url,
-      meta?.codec || meta?.audioQuality,
-      meta?.audioQuality
-    );
+    const detected = detectRealAudioFormat(upstreamRes.headers.get('content-type'), streamInfo.url, meta?.codec, meta?.audioQuality);
     const realBitrateKbps = calculateRealBitrateKbps(meta, contentLength, durationSecQuery);
 
     res.status(upstreamRes.status);
@@ -652,9 +501,7 @@ app.get('/play/:id', async (req, res) => {
     if (realBitrateKbps > 0) res.set('X-Audio-Bitrate-Kbps', String(realBitrateKbps));
     res.set('Accept-Ranges', 'bytes');
     if (contentLength > 0) res.set('Content-Length', String(contentLength));
-    if (upstreamRes.headers.get('content-range')) {
-      res.set('Content-Range', upstreamRes.headers.get('content-range'));
-    }
+    if (upstreamRes.headers.get('content-range')) res.set('Content-Range', upstreamRes.headers.get('content-range'));
 
     Readable.fromWeb(upstreamRes.body).pipe(res);
   } catch (err) {
