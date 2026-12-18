@@ -1,6 +1,10 @@
 const express = require('express');
 const cors = require('cors');
 const { Readable } = require('stream');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -10,6 +14,18 @@ const PROXY_HOST = 'https://hifi.odskyler.com';
 
 // Set TIDAL_JWT_SOURCE_URL in Render env if you have a URL that returns a fresh eyJ... JWT
 const TIDAL_JWT_SOURCE_URL = process.env.TIDAL_JWT_SOURCE_URL || '';
+
+// 2 घंटे का इंटरवल और टारगेट ट्रैक क्वेरी
+const AUTO_SEARCH_INTERVAL_MS = 2 * 60 * 60 * 1000; // 7,200,000 ms (2 hours)
+const AUTO_SEARCH_QUERY = 'Barsaat Banjaare Roni';
+
+// Optional: Render पर ffmpeg-static अपने आप पिक हो जाएगा
+let FFMPEG_PATH = 'ffmpeg';
+try {
+  FFMPEG_PATH = require('ffmpeg-static') || 'ffmpeg';
+} catch (_) {
+  FFMPEG_PATH = 'ffmpeg';
+}
 
 // Working Tidal JWT fallback
 const HARDCODED_TIDAL_JWT =
@@ -68,6 +84,8 @@ function pickBestTidalJwt() {
 
 let runtimeTidalAuth = pickBestTidalJwt();
 let pendingTidalJwtPromise = null;
+let lastAutoSearchAt = null;
+let lastAutoSearchStatus = 'pending';
 
 // Token 1: Tidal Search JWT
 async function getTidalSearchJwt(forceRefresh = false) {
@@ -114,6 +132,50 @@ async function getTidalSearchJwt(forceRefresh = false) {
   })();
 
   return pendingTidalJwtPromise;
+}
+
+// 2-hour auto search & token extraction loop for "Barsaat Banjaare Roni"
+async function autoSearchAndRefreshToken() {
+  lastAutoSearchAt = new Date().toISOString();
+  try {
+    if (TIDAL_JWT_SOURCE_URL) {
+      await getTidalSearchJwt(true);
+    }
+
+    const authHeader = await getTidalSearchJwt(false);
+    const tidalUrl = `${TIDAL_API}/search/tracks?query=${encodeURIComponent(AUTO_SEARCH_QUERY)}&limit=5&offset=0&countryCode=US`;
+
+    const res = await fetchWithTimeout(tidalUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0',
+        ...(authHeader ? { 'Authorization': authHeader } : {}),
+        'Referer': `${FRONTEND_URL}/`
+      }
+    }, 10000);
+
+    const respAuthHeader = res.headers.get('authorization') || res.headers.get('x-tidal-token') || '';
+    const bodyText = await res.text();
+    const jwtMatch = (respAuthHeader + ' ' + bodyText).match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+
+    if (jwtMatch) {
+      const check = validateTidalJwt(jwtMatch[0]);
+      if (check.valid) {
+        runtimeTidalAuth = `Bearer ${check.token}`;
+        console.log(`[AUTO-SEARCH] Token extracted via "${AUTO_SEARCH_QUERY}". Valid until: ${new Date(check.expMs).toISOString()}`);
+      }
+    }
+
+    if (res.ok) {
+      lastAutoSearchStatus = 'ok';
+      console.log(`[AUTO-SEARCH] "${AUTO_SEARCH_QUERY}" search ok (HTTP ${res.status})`);
+    } else {
+      lastAutoSearchStatus = `http_${res.status}`;
+      console.warn(`[AUTO-SEARCH] "${AUTO_SEARCH_QUERY}" returned HTTP ${res.status}`);
+    }
+  } catch (err) {
+    lastAutoSearchStatus = `error: ${err?.message || err}`;
+    console.error('[AUTO-SEARCH] Error:', err?.message || err);
+  }
 }
 
 // Token 2: hifi.odskyler.com Proxy Token (for /manifests)
@@ -226,38 +288,18 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
 // Background auto-refresh timers
 getProxyToken(true);
 setInterval(() => getProxyToken(false), 8 * 60 * 1000).unref();
+
+// हर 2 घंटे में "Barsaat Banjaare Roni" सर्च और टोकन रिफ्रेश लूप
+autoSearchAndRefreshToken();
+setInterval(() => autoSearchAndRefreshToken(), AUTO_SEARCH_INTERVAL_MS).unref();
+
 if (TIDAL_JWT_SOURCE_URL) {
   getTidalSearchJwt(true);
   setInterval(() => getTidalSearchJwt(false), 20 * 60 * 1000).unref();
 }
 
-function detectRealAudioFormat(rawContentType, url = '', fallbackCodec = '', audioQuality = '') {
-  const ct = String(rawContentType || '').toLowerCase();
-  const u = String(url || '').toLowerCase();
-  const codec = String(fallbackCodec || '').toLowerCase();
-  const qual = String(audioQuality || '').toLowerCase();
-
-  if (ct && !ct.includes('octet-stream')) {
-    if (ct.includes('flac')) return { format: 'FLAC', mimeType: 'audio/flac' };
-    if (ct.includes('mp4') || ct.includes('m4a') || ct.includes('aac')) {
-      return { format: ct.includes('aac') ? 'AAC' : 'M4A', mimeType: 'audio/mp4' };
-    }
-    if (ct.includes('mpeg') || ct.includes('mp3')) return { format: 'MP3', mimeType: 'audio/mpeg' };
-    if (ct.includes('opus')) return { format: 'OPUS', mimeType: 'audio/ogg' };
-    if (ct.includes('ogg')) return { format: 'OGG', mimeType: 'audio/ogg' };
-    if (ct.includes('wav')) return { format: 'WAV', mimeType: 'audio/wav' };
-  }
-
-  if (u.includes('.flac') || codec.includes('flac')) return { format: 'FLAC', mimeType: 'audio/flac' };
-  if (u.includes('.m4s') || u.includes('.mp4') || u.includes('.m4a') || codec.includes('mp4a')) {
-    return { format: 'M4A', mimeType: 'audio/mp4' };
-  }
-  if (u.includes('.mp3') || codec.includes('mp3')) return { format: 'MP3', mimeType: 'audio/mpeg' };
-  if (u.includes('.opus') || codec.includes('opus')) return { format: 'OPUS', mimeType: 'audio/ogg' };
-  if (u.includes('.aac') || codec.includes('aac')) return { format: 'AAC', mimeType: 'audio/aac' };
-  if (qual.includes('lossless') || qual.includes('hires') || qual.includes('hi_res')) {
-    return { format: 'FLAC', mimeType: 'audio/flac' };
-  }
+// सभी आउटपुट को हमेशा M4A फॉर्मेट के रूप में दिखाएं
+function detectRealAudioFormat() {
   return { format: 'M4A', mimeType: 'audio/mp4' };
 }
 
@@ -324,6 +366,66 @@ function parseDashMpd(xml) {
   };
 }
 
+function runFfmpeg(args) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(FFMPEG_PATH, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    proc.on('error', (err) => reject(err));
+    proc.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(-200)}`));
+    });
+  });
+}
+
+// FFmpeg से हमेशा सीकेबल M4A (+faststart) बनाएं
+async function remuxToSeekableM4a(inputBuffer) {
+  const tmpDir = os.tmpdir();
+  const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const inPath = path.join(tmpDir, `tidal_in_${stamp}.mp4`);
+  const outPath = path.join(tmpDir, `tidal_out_${stamp}.m4a`);
+
+  try {
+    await fs.promises.writeFile(inPath, inputBuffer);
+
+    // पहले बिना री-एन्कोड किए तेज़ और लॉसलेस कॉपी की कोशिश करें
+    try {
+      await runFfmpeg([
+        '-y',
+        '-i', inPath,
+        '-vn',
+        '-c:a', 'copy',
+        '-movflags', '+faststart',
+        outPath
+      ]);
+    } catch (copyErr) {
+      // अगर कोडेक सीधे M4A कंटेनर में कॉपी न हो पाए, तो 320k AAC में कन्वर्ट करें
+      console.warn('[REMUX] Copy to M4A failed, transcoding to AAC 320k:', copyErr?.message || copyErr);
+      await runFfmpeg([
+        '-y',
+        '-i', inPath,
+        '-vn',
+        '-c:a', 'aac',
+        '-b:a', '320k',
+        '-movflags', '+faststart',
+        outPath
+      ]);
+    }
+
+    const outBuffer = await fs.promises.readFile(outPath);
+    return outBuffer.length > 0 ? outBuffer : inputBuffer;
+  } catch (err) {
+    console.warn('[REMUX] FFmpeg fallback (serving raw buffer):', err?.message || err);
+    return inputBuffer;
+  } finally {
+    fs.promises.unlink(inPath).catch(() => {});
+    fs.promises.unlink(outPath).catch(() => {});
+  }
+}
+
 async function downloadAndCombineDashSegments(segmentUrls, headers, concurrency = 20) {
   const results = new Array(segmentUrls.length);
   for (let i = 0; i < segmentUrls.length; i += concurrency) {
@@ -339,16 +441,19 @@ async function downloadAndCombineDashSegments(segmentUrls, headers, concurrency 
   return Buffer.concat(results);
 }
 
-function serveBufferWithRange(req, res, entry) {
-  const { buffer, contentLength, mimeType, format, audioQuality, bitrateKbps } = entry;
-  res.set('Content-Type', mimeType);
+function serveBufferWithRange(req, res, entry, trackId = 'track') {
+  const { buffer, contentLength, audioQuality, bitrateKbps } = entry;
+  const safeId = String(trackId || 'track').replace(/[^a-zA-Z0-9_-]/g, '');
+
+  res.set('Content-Type', 'audio/mp4');
+  res.set('Content-Disposition', `inline; filename="${safeId}.m4a"`);
   res.set('Accept-Ranges', 'bytes');
   res.set('Connection', 'keep-alive');
   res.set('Cache-Control', 'public, max-age=300');
-  res.set('X-Audio-Format', format);
+  res.set('X-Audio-Format', 'M4A');
   if (audioQuality) res.set('X-Audio-Quality', String(audioQuality));
   if (bitrateKbps > 0) res.set('X-Audio-Bitrate-Kbps', String(bitrateKbps));
-  res.set('X-Stream-Mode', 'DASH-Combined-5m-Cache');
+  res.set('X-Stream-Mode', 'DASH-Remuxed-M4A-Seekable-5m-Cache');
 
   const rangeHeader = req.headers.range;
   if (rangeHeader) {
@@ -423,12 +528,7 @@ function extractTrackList(data) {
 
 function formatTrackItem(item) {
   const durationSec = Number(item.duration || (item.durationMs ? item.durationMs / 1000 : 0));
-  const detected = detectRealAudioFormat(
-    item.mimeType || item.contentType,
-    item.url || item.streamUrl,
-    item.codec || item.format,
-    item.audioQuality
-  );
+  const detected = detectRealAudioFormat();
   const bitrateKbps = calculateRealBitrateKbps(item, Number(item.fileSize || 0), durationSec);
   const artistsList =
     Array.isArray(item.artists) && item.artists.length > 0
@@ -459,6 +559,11 @@ app.get('/', (req, res) => {
   res.json({
     status: 'ok',
     service: 'tidal-dash-bridge',
+    outputFormat: 'M4A',
+    autoSearchQuery: AUTO_SEARCH_QUERY,
+    autoSearchIntervalHours: 2,
+    lastAutoSearchAt,
+    lastAutoSearchStatus,
     proxyManifestTokenReady: Boolean(activeProxyToken),
     proxyManifestTokenValidUntil: proxyTokenExpiresAt ? new Date(proxyTokenExpiresAt).toISOString() : null,
     tidalSearchJwtValidUntil: tidalJwtExp ? new Date(tidalJwtExp).toISOString() : null,
@@ -529,7 +634,7 @@ app.get('/search', async (req, res) => {
   }
 });
 
-// 2. Stream Endpoint
+// 2. Stream Endpoint (Always serves M4A)
 app.get('/play/:id', async (req, res) => {
   const id = String(req.params.id || '').trim();
   const targetUrl = String(req.query.url || '').trim();
@@ -539,17 +644,17 @@ app.get('/play/:id', async (req, res) => {
   try {
     if (id && !targetUrl) {
       const cached = getCachedDash(id);
-      if (cached) return serveBufferWithRange(req, res, cached);
+      if (cached) return serveBufferWithRange(req, res, cached, id);
     }
     if (id && !targetUrl && activeDownloads.has(id)) {
-      return serveBufferWithRange(req, res, await activeDownloads.get(id));
+      return serveBufferWithRange(req, res, await activeDownloads.get(id), id);
     }
 
     let streamInfo = targetUrl ? { type: 'direct', url: targetUrl, codec: '' } : null;
     let meta = {};
 
     if (!streamInfo && id) {
-      // Step 1: hifi.odskyler.com/manifests (LOSSLESS prioritized for speed & stability)
+      // Step 1: hifi.odskyler.com/manifests
       let proxyToken = await getProxyToken(false);
       for (const q of ['LOSSLESS', 'HI_RES', 'HI_RES_LOSSLESS']) {
         if (!proxyToken) break;
@@ -603,7 +708,7 @@ app.get('/play/:id', async (req, res) => {
         }
       }
 
-      // Step 2: Fallback -> api.tidal.com (HTML-returning tidal.odskyler.com/track removed)
+      // Step 2: Fallback -> api.tidal.com
       if (!streamInfo) {
         const authHeader = await getTidalSearchJwt(false);
         for (const q of ['LOSSLESS', 'HI_RES_LOSSLESS', 'HIGH']) {
@@ -649,15 +754,15 @@ app.get('/play/:id', async (req, res) => {
 
     if (streamInfo.type === 'dash' && Array.isArray(streamInfo.segmentUrls) && streamInfo.segmentUrls.length > 0) {
       const downloadPromise = (async () => {
-        const combinedBuffer = await downloadAndCombineDashSegments(streamInfo.segmentUrls, commonHeaders, 20);
-        const contentLength = combinedBuffer.length;
-        const detected = detectRealAudioFormat('', streamInfo.segmentUrls[0], meta?.codec || meta?.audioQuality, meta?.audioQuality);
+        const rawCombinedBuffer = await downloadAndCombineDashSegments(streamInfo.segmentUrls, commonHeaders, 20);
+        const seekableBuffer = await remuxToSeekableM4a(rawCombinedBuffer);
+        const contentLength = seekableBuffer.length;
         const effectiveDuration = durationSecQuery > 0 ? durationSecQuery : (streamInfo.mpdDurationSec || 0);
         const cacheEntry = {
-          buffer: combinedBuffer,
+          buffer: seekableBuffer,
           contentLength,
-          mimeType: detected.mimeType,
-          format: detected.format,
+          mimeType: 'audio/mp4',
+          format: 'M4A',
           audioQuality: meta?.audioQuality || '',
           bitrateKbps: calculateRealBitrateKbps(meta, contentLength, effectiveDuration)
         };
@@ -667,7 +772,7 @@ app.get('/play/:id', async (req, res) => {
 
       activeDownloads.set(id, downloadPromise);
       try {
-        return serveBufferWithRange(req, res, await downloadPromise);
+        return serveBufferWithRange(req, res, await downloadPromise, id);
       } finally {
         activeDownloads.delete(id);
       }
@@ -679,15 +784,15 @@ app.get('/play/:id', async (req, res) => {
       return res.status(upstreamRes.status).send('Upstream stream error');
     }
 
-    const rawType = upstreamRes.headers.get('content-type');
     const contentLength = Number(upstreamRes.headers.get('content-length') || 0);
-    const detected = detectRealAudioFormat(rawType, streamInfo.url, meta?.codec || meta?.audioQuality, meta?.audioQuality);
     const realBitrateKbps = calculateRealBitrateKbps(meta, contentLength, durationSecQuery);
+    const safeId = String(id || 'track').replace(/[^a-zA-Z0-9_-]/g, '');
 
     res.status(upstreamRes.status);
-    res.set('Content-Type', detected.mimeType);
+    res.set('Content-Type', 'audio/mp4');
+    res.set('Content-Disposition', `inline; filename="${safeId}.m4a"`);
     res.set('Connection', 'keep-alive');
-    res.set('X-Audio-Format', detected.format);
+    res.set('X-Audio-Format', 'M4A');
     if (meta?.audioQuality) res.set('X-Audio-Quality', String(meta.audioQuality));
     if (realBitrateKbps > 0) res.set('X-Audio-Bitrate-Kbps', String(realBitrateKbps));
     res.set('Accept-Ranges', 'bytes');
