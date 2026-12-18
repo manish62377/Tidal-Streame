@@ -101,41 +101,74 @@ async function searchYouTubeMetadata(query, limit = 25) {
   }
 }
 
-// ---------------- TIDAL ID RESOLVER (NO SEARCH TOKEN NEEDED) ----------------
+// ---------------- TIDAL ID RESOLVER (FREE, NO TOKEN NEEDED) ----------------
 
-async function resolveTidalTrackId(title, artist, targetDurationSec) {
+async function resolveTidalTrackId(title, artist, targetDurationSec, rawYtId = '') {
+  // Method 1: Odesli / SongLink API (Direct YouTube Video ID -> Exact Tidal Track ID)
+  const cleanYtId = String(rawYtId || '').replace(/^yt_/, '').trim();
+  if (cleanYtId && cleanYtId.length >= 6) {
+    try {
+      const ytUrl = `https://www.youtube.com/watch?v=${cleanYtId}`;
+      const odesliUrl = `https://api.song.link/v1-alpha.1/links?url=${encodeURIComponent(ytUrl)}`;
+      const res = await fetchWithTimeout(odesliUrl, {
+        headers: { 'User-Agent': 'Mozilla/5.0' }
+      }, 10000);
+
+      if (res.ok) {
+        const data = await res.json();
+        const tidalEntity = data?.linksByPlatform?.tidal;
+        if (tidalEntity?.entityUniqueId) {
+          // Format usually: "TIDAL_SONG::12345678"
+          const match = String(tidalEntity.entityUniqueId).match(/(\d+)$/);
+          if (match) {
+            console.log(`[RESOLVER] Matched YouTube ${cleanYtId} -> Tidal ID ${match[1]} via Song.link`);
+            return match[1];
+          }
+        }
+        if (tidalEntity?.url) {
+          const urlMatch = String(tidalEntity.url).match(/\/track\/(\d+)/);
+          if (urlMatch) {
+            console.log(`[RESOLVER] Matched YouTube ${cleanYtId} -> Tidal ID ${urlMatch[1]} via Song.link URL`);
+            return urlMatch[1];
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[RESOLVER] Song.link failed:', err?.message || err);
+    }
+  }
+
+  // Method 2: Fallback via PROXY_HOST /search
   const cleanQ = `${artist || ''} ${title || ''}`.trim();
   if (!cleanQ) return null;
 
-  // Method 1: Try free public search via Odesli / SongLink not needed -> use public Tidal-compatible endpoints if configured
-  // or fallback to api.deezer / itunes just to verify exact ISRC? Wait: hifi.odskyler.com/manifests accepts Tidal ID.
-  // First check if a public HIFI search endpoint exists on PROXY_HOST:
   try {
     const proxyToken = await getProxyToken(false);
     if (proxyToken) {
-      const url = `${PROXY_HOST}/search?query=${encodeURIComponent(cleanQ)}`;
-      const res = await fetchWithTimeout(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0',
-          'Authorization': `Bearer ${proxyToken}`,
-          'Referer': `${FRONTEND_URL}/`
-        }
-      }, 8000);
-      if (res.ok) {
-        const data = await res.json();
-        const list = extractTrackList(data);
-        if (list.length > 0) {
-          const best = pickBestDurationMatch(list, targetDurationSec);
-          if (best?.id) {
-            console.log(`[RESOLVER] Matched "${cleanQ}" -> Tidal ID ${best.id} via proxy`);
-            return String(best.id);
+      for (const p of [`/search?query=${encodeURIComponent(cleanQ)}`, `/search?q=${encodeURIComponent(cleanQ)}`]) {
+        const res = await fetchWithTimeout(`${PROXY_HOST}${p}`, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0',
+            'Authorization': `Bearer ${proxyToken}`,
+            'Referer': `${FRONTEND_URL}/`
+          }
+        }, 8000);
+        if (res.ok) {
+          const data = await res.json();
+          const list = extractTrackList(data);
+          if (list.length > 0) {
+            const best = pickBestDurationMatch(list, targetDurationSec);
+            if (best?.id) {
+              console.log(`[RESOLVER] Matched "${cleanQ}" -> Tidal ID ${best.id} via proxy`);
+              return String(best.id);
+            }
           }
         }
       }
     }
   } catch (_) {}
 
-  // Method 2: Use existing auto-refreshed Proxy Token against Tidal v1 search
+  // Method 3: Fallback via Tidal API v1 using Proxy Token
   try {
     const proxyToken = await getProxyToken(false);
     if (proxyToken) {
@@ -168,7 +201,6 @@ function pickBestDurationMatch(tracks, targetDurationSec) {
   if (!tracks.length) return null;
   if (!targetDurationSec || targetDurationSec <= 0) return tracks[0];
 
-  // Prioritize tracks whose duration is within ±5 seconds of the YouTube track
   const closeMatch = tracks.find(
     (t) => Math.abs(Number(t.duration || 0) - targetDurationSec) <= 5
   );
@@ -563,6 +595,7 @@ app.get('/', (req, res) => {
     status: 'ok',
     service: 'youtube-search-tidal-dash-bridge',
     searchProvider: 'YouTube (yt-search, no token required)',
+    idResolver: 'Song.link / Odesli + Proxy Fallback',
     streamProvider: 'Tidal (hifi.odskyler.com/manifests)',
     outputFormat: 'FLAC (fallback M4A)',
     proxyManifestTokenReady: Boolean(activeProxyToken),
@@ -620,8 +653,8 @@ app.get('/play/:id', async (req, res) => {
         durationSecQuery = cachedMeta.durationSec;
       }
 
-      if (searchTitle || searchArtist) {
-        tidalId = await resolveTidalTrackId(searchTitle, searchArtist, durationSecQuery);
+      if (searchTitle || searchArtist || rawId) {
+        tidalId = await resolveTidalTrackId(searchTitle, searchArtist, durationSecQuery, rawId);
       }
 
       if (!tidalId) {
