@@ -12,14 +12,11 @@ const FRONTEND_URL = 'https://tidal.odskyler.com';
 const TIDAL_API = 'https://api.tidal.com/v1';
 const PROXY_HOST = 'https://hifi.odskyler.com';
 
-// Set TIDAL_JWT_SOURCE_URL in Render env if you have a URL that returns a fresh eyJ... JWT
 const TIDAL_JWT_SOURCE_URL = process.env.TIDAL_JWT_SOURCE_URL || '';
 
-// 2 घंटे का इंटरवल और टारगेट ट्रैक क्वेरी
-const AUTO_SEARCH_INTERVAL_MS = 2 * 60 * 60 * 1000; // 7,200,000 ms (2 hours)
+const AUTO_SEARCH_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2 hours
 const AUTO_SEARCH_QUERY = 'Barsaat Banjaare Roni';
 
-// Optional: Render पर ffmpeg-static अपने आप पिक हो जाएगा
 let FFMPEG_PATH = 'ffmpeg';
 try {
   FFMPEG_PATH = require('ffmpeg-static') || 'ffmpeg';
@@ -27,7 +24,6 @@ try {
   FFMPEG_PATH = 'ffmpeg';
 }
 
-// Working Tidal JWT fallback
 const HARDCODED_TIDAL_JWT =
   'Bearer eyJraWQiOiJ2OU1GbFhqWSIsImFsZyI6IkVTMjU2In0.eyJ0eXBlIjoibzJfYWNjZXNzIiwic2NvcGUiOiIiLCJnVmVyIjowLCJzVmVyIjowLCJjaWQiOjEzNTU3LCJhdCI6IklOVEVSTkFMIiwiZXhwIjoxNzk3NTQxNzAxLCJpc3MiOiJodHRwczovL2F1dGgudGlkYWwuY29tL3YxIn0.iICubnNJAqQ3b1RUoQcq21mIeGpIE13dBW1A4JnSxnbx07KXh4gDzp0ZKxsrhk934VByzkR5PsaXMg3BoqNyvA';
 
@@ -87,7 +83,6 @@ let pendingTidalJwtPromise = null;
 let lastAutoSearchAt = null;
 let lastAutoSearchStatus = 'pending';
 
-// Token 1: Tidal Search JWT
 async function getTidalSearchJwt(forceRefresh = false) {
   if (!forceRefresh) {
     const check = validateTidalJwt(runtimeTidalAuth);
@@ -134,7 +129,6 @@ async function getTidalSearchJwt(forceRefresh = false) {
   return pendingTidalJwtPromise;
 }
 
-// 2-hour auto search & token extraction loop for "Barsaat Banjaare Roni"
 async function autoSearchAndRefreshToken() {
   lastAutoSearchAt = new Date().toISOString();
   try {
@@ -178,7 +172,6 @@ async function autoSearchAndRefreshToken() {
   }
 }
 
-// Token 2: hifi.odskyler.com Proxy Token (for /manifests)
 let activeProxyToken = process.env.HIFI_BEARER_TOKEN || null;
 let proxyTokenExpiresAt = activeProxyToken ? Date.now() + 9 * 60 * 1000 : 0;
 let pendingProxyTokenPromise = null;
@@ -231,7 +224,7 @@ async function getProxyToken(forceRefresh = false) {
 
 const dashCache = new Map();
 const activeDownloads = new Map();
-const MAX_CACHE_BYTES = 100 * 1024 * 1024; // 100 MB
+const MAX_CACHE_BYTES = 150 * 1024 * 1024; // Increased to 150 MB to fit larger FLAC files
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 let currentCacheBytes = 0;
 
@@ -285,11 +278,8 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   }
 }
 
-// Background auto-refresh timers
 getProxyToken(true);
 setInterval(() => getProxyToken(false), 8 * 60 * 1000).unref();
-
-// हर 2 घंटे में "Barsaat Banjaare Roni" सर्च और टोकन रिफ्रेश लूप
 autoSearchAndRefreshToken();
 setInterval(() => autoSearchAndRefreshToken(), AUTO_SEARCH_INTERVAL_MS).unref();
 
@@ -298,9 +288,8 @@ if (TIDAL_JWT_SOURCE_URL) {
   setInterval(() => getTidalSearchJwt(false), 20 * 60 * 1000).unref();
 }
 
-// सभी आउटपुट को हमेशा M4A फॉर्मेट के रूप में दिखाएं
-function detectRealAudioFormat() {
-  return { format: 'M4A', mimeType: 'audio/mp4' };
+function isFlacCodec(codec) {
+  return String(codec || '').toLowerCase().includes('flac');
 }
 
 function calculateRealBitrateKbps(itemOrMeta, contentLengthBytes, durationSec) {
@@ -328,42 +317,117 @@ function parseMpdDurationSec(xml) {
   return Number(match[1] || 0) * 3600 + Number(match[2] || 0) * 60 + Number(match[3] || 0);
 }
 
+// FIXED: Scans ALL <Representation> blocks and prioritizes FLAC (highest bandwidth) over AAC
 function parseDashMpd(xml) {
   const cleanXml = xml.replace(/&amp;/g, '&');
-  const templateMatch = cleanXml.match(/<SegmentTemplate[^>]*>/i);
-  if (!templateMatch) return null;
+  const mpdDurationSec = parseMpdDurationSec(cleanXml);
 
-  const tag = templateMatch[0];
-  const initMatch = tag.match(/initialization="([^"]+)"/i);
-  const mediaMatch = tag.match(/media="([^"]+)"/i);
-  const startNumMatch = tag.match(/startNumber="(\d+)"/i);
-  const codecMatch = cleanXml.match(/codecs="([^"]+)"/i);
-  if (!initMatch || !mediaMatch) return null;
+  const repRegex = /<Representation\b([^>]*)>([\s\S]*?)<\/Representation>/gi;
+  const candidates = [];
+  let match;
 
-  const startNumber = startNumMatch ? parseInt(startNumMatch[1], 10) : 1;
-  let totalSegments = 0;
-  const timelineMatch = cleanXml.match(/<SegmentTimeline[^>]*>([\s\S]*?)<\/SegmentTimeline>/i);
-  if (timelineMatch) {
-    const sTags = timelineMatch[1].match(/<S\b[^>]*\/?>/gi) || [];
-    for (const sTag of sTags) {
-      const rMatch = sTag.match(/r="(-?\d+)"/i);
-      const repeat = rMatch ? parseInt(rMatch[1], 10) : 0;
-      totalSegments += repeat >= 0 ? repeat + 1 : 1;
+  while ((match = repRegex.exec(cleanXml)) !== null) {
+    const attrs = match[1];
+    const body = match[2];
+
+    const idMatch = attrs.match(/id="([^"]+)"/i);
+    const codecMatch = attrs.match(/codecs="([^"]+)"/i) || body.match(/codecs="([^"]+)"/i);
+    const bwMatch = attrs.match(/bandwidth="(\d+)"/i);
+    const templateMatch = body.match(/<SegmentTemplate[^>]*>/i);
+
+    if (!templateMatch) continue;
+    const tag = templateMatch[0];
+    const initMatch = tag.match(/initialization="([^"]+)"/i);
+    const mediaMatch = tag.match(/media="([^"]+)"/i);
+    const startNumMatch = tag.match(/startNumber="(\d+)"/i);
+
+    if (!initMatch || !mediaMatch) continue;
+
+    const startNumber = startNumMatch ? parseInt(startNumMatch[1], 10) : 1;
+    let totalSegments = 0;
+    const timelineMatch = body.match(/<SegmentTimeline[^>]*>([\s\S]*?)<\/SegmentTimeline>/i);
+    if (timelineMatch) {
+      const sTags = timelineMatch[1].match(/<S\b[^>]*\/?>/gi) || [];
+      for (const sTag of sTags) {
+        const rMatch = sTag.match(/r="(-?\d+)"/i);
+        const repeat = rMatch ? parseInt(rMatch[1], 10) : 0;
+        totalSegments += repeat >= 0 ? repeat + 1 : 1;
+      }
     }
-  }
-  if (totalSegments <= 0) return null;
+    if (totalSegments <= 0) continue;
 
-  const segmentUrls = [initMatch[1]];
-  for (let i = 0; i < totalSegments; i++) {
-    segmentUrls.push(mediaMatch[1].replace(/\$Number\$/g, String(startNumber + i)));
+    const repId = idMatch ? idMatch[1] : '';
+    const replaceVars = (url) =>
+      url.replace(/\$RepresentationID\$/g, repId);
+
+    const segmentUrls = [replaceVars(initMatch[1])];
+    for (let i = 0; i < totalSegments; i++) {
+      segmentUrls.push(
+        replaceVars(mediaMatch[1]).replace(/\$Number\$/g, String(startNumber + i))
+      );
+    }
+
+    const codec = codecMatch ? codecMatch[1] : '';
+    const bandwidth = bwMatch ? parseInt(bwMatch[1], 10) : 0;
+
+    candidates.push({
+      type: 'dash',
+      segmentUrls,
+      codec,
+      bandwidth,
+      isFlac: isFlacCodec(codec),
+      mpdDurationSec
+    });
   }
 
-  return {
-    type: 'dash',
-    segmentUrls,
-    codec: codecMatch ? codecMatch[1] : '',
-    mpdDurationSec: parseMpdDurationSec(cleanXml)
-  };
+  // Fallback for single-template MPDs without <Representation> wrappers
+  if (candidates.length === 0) {
+    const templateMatch = cleanXml.match(/<SegmentTemplate[^>]*>/i);
+    if (!templateMatch) return null;
+    const tag = templateMatch[0];
+    const initMatch = tag.match(/initialization="([^"]+)"/i);
+    const mediaMatch = tag.match(/media="([^"]+)"/i);
+    const startNumMatch = tag.match(/startNumber="(\d+)"/i);
+    const codecMatch = cleanXml.match(/codecs="([^"]+)"/i);
+    if (!initMatch || !mediaMatch) return null;
+
+    const startNumber = startNumMatch ? parseInt(startNumMatch[1], 10) : 1;
+    let totalSegments = 0;
+    const timelineMatch = cleanXml.match(/<SegmentTimeline[^>]*>([\s\S]*?)<\/SegmentTimeline>/i);
+    if (timelineMatch) {
+      const sTags = timelineMatch[1].match(/<S\b[^>]*\/?>/gi) || [];
+      for (const sTag of sTags) {
+        const rMatch = sTag.match(/r="(-?\d+)"/i);
+        const repeat = rMatch ? parseInt(rMatch[1], 10) : 0;
+        totalSegments += repeat >= 0 ? repeat + 1 : 1;
+      }
+    }
+    if (totalSegments <= 0) return null;
+
+    const segmentUrls = [initMatch[1]];
+    for (let i = 0; i < totalSegments; i++) {
+      segmentUrls.push(mediaMatch[1].replace(/\$Number\$/g, String(startNumber + i)));
+    }
+    const codec = codecMatch ? codecMatch[1] : '';
+    return {
+      type: 'dash',
+      segmentUrls,
+      codec,
+      isFlac: isFlacCodec(codec),
+      bandwidth: 0,
+      mpdDurationSec
+    };
+  }
+
+  // Sort: FLAC strictly first, then highest bandwidth first
+  candidates.sort((a, b) => {
+    if (a.isFlac !== b.isFlac) return a.isFlac ? -1 : 1;
+    return b.bandwidth - a.bandwidth;
+  });
+
+  const best = candidates[0];
+  console.log(`[MPD] Found ${candidates.length} stream(s). Selected codec="${best.codec}" bandwidth=${best.bandwidth}`);
+  return best;
 }
 
 function runFfmpeg(args) {
@@ -376,50 +440,64 @@ function runFfmpeg(args) {
     proc.on('error', (err) => reject(err));
     proc.on('close', (code) => {
       if (code === 0) resolve();
-      else reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(-200)}`));
+      else reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(-250)}`));
     });
   });
 }
 
-// FFmpeg से हमेशा सीकेबल M4A (+faststart) बनाएं
-async function remuxToSeekableM4a(inputBuffer) {
+// FIXED: Preserves true FLAC lossless audio in a .flac container without downgrading to AAC
+async function remuxToSeekableAudio(inputBuffer, codec) {
+  const flac = isFlacCodec(codec);
   const tmpDir = os.tmpdir();
   const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const inPath = path.join(tmpDir, `tidal_in_${stamp}.mp4`);
-  const outPath = path.join(tmpDir, `tidal_out_${stamp}.m4a`);
+  const outExt = flac ? 'flac' : 'm4a';
+  const outPath = path.join(tmpDir, `tidal_out_${stamp}.${outExt}`);
 
   try {
     await fs.promises.writeFile(inPath, inputBuffer);
 
-    // पहले बिना री-एन्कोड किए तेज़ और लॉसलेस कॉपी की कोशिश करें
+    if (flac) {
+      // Try pure FLAC copy into seekable .flac container (0 quality loss)
+      try {
+        await runFfmpeg(['-y', '-i', inPath, '-vn', '-c:a', 'copy', outPath]);
+        const outBuffer = await fs.promises.readFile(outPath);
+        if (outBuffer.length > 0) {
+          return { buffer: outBuffer, format: 'FLAC', mimeType: 'audio/flac', ext: 'flac' };
+        }
+      } catch (flacCopyErr) {
+        console.warn('[REMUX] FLAC copy failed, trying re-mux to FLAC:', flacCopyErr?.message || flacCopyErr);
+        await runFfmpeg(['-y', '-i', inPath, '-vn', '-c:a', 'flac', outPath]);
+        const outBuffer = await fs.promises.readFile(outPath);
+        if (outBuffer.length > 0) {
+          return { buffer: outBuffer, format: 'FLAC', mimeType: 'audio/flac', ext: 'flac' };
+        }
+      }
+    }
+
+    // Fallback / non-FLAC: seekable M4A (+faststart)
     try {
-      await runFfmpeg([
-        '-y',
-        '-i', inPath,
-        '-vn',
-        '-c:a', 'copy',
-        '-movflags', '+faststart',
-        outPath
-      ]);
+      await runFfmpeg(['-y', '-i', inPath, '-vn', '-c:a', 'copy', '-movflags', '+faststart', outPath]);
     } catch (copyErr) {
-      // अगर कोडेक सीधे M4A कंटेनर में कॉपी न हो पाए, तो 320k AAC में कन्वर्ट करें
       console.warn('[REMUX] Copy to M4A failed, transcoding to AAC 320k:', copyErr?.message || copyErr);
-      await runFfmpeg([
-        '-y',
-        '-i', inPath,
-        '-vn',
-        '-c:a', 'aac',
-        '-b:a', '320k',
-        '-movflags', '+faststart',
-        outPath
-      ]);
+      await runFfmpeg(['-y', '-i', inPath, '-vn', '-c:a', 'aac', '-b:a', '320k', '-movflags', '+faststart', outPath]);
     }
 
     const outBuffer = await fs.promises.readFile(outPath);
-    return outBuffer.length > 0 ? outBuffer : inputBuffer;
+    return {
+      buffer: outBuffer.length > 0 ? outBuffer : inputBuffer,
+      format: 'M4A',
+      mimeType: 'audio/mp4',
+      ext: 'm4a'
+    };
   } catch (err) {
     console.warn('[REMUX] FFmpeg fallback (serving raw buffer):', err?.message || err);
-    return inputBuffer;
+    return {
+      buffer: inputBuffer,
+      format: flac ? 'FLAC' : 'M4A',
+      mimeType: flac ? 'audio/flac' : 'audio/mp4',
+      ext: flac ? 'flac' : 'm4a'
+    };
   } finally {
     fs.promises.unlink(inPath).catch(() => {});
     fs.promises.unlink(outPath).catch(() => {});
@@ -442,18 +520,18 @@ async function downloadAndCombineDashSegments(segmentUrls, headers, concurrency 
 }
 
 function serveBufferWithRange(req, res, entry, trackId = 'track') {
-  const { buffer, contentLength, audioQuality, bitrateKbps } = entry;
+  const { buffer, contentLength, audioQuality, bitrateKbps, format, mimeType, ext } = entry;
   const safeId = String(trackId || 'track').replace(/[^a-zA-Z0-9_-]/g, '');
 
-  res.set('Content-Type', 'audio/mp4');
-  res.set('Content-Disposition', `inline; filename="${safeId}.m4a"`);
+  res.set('Content-Type', mimeType || 'audio/mp4');
+  res.set('Content-Disposition', `inline; filename="${safeId}.${ext || 'm4a'}"`);
   res.set('Accept-Ranges', 'bytes');
   res.set('Connection', 'keep-alive');
   res.set('Cache-Control', 'public, max-age=300');
-  res.set('X-Audio-Format', 'M4A');
+  res.set('X-Audio-Format', format || 'M4A');
   if (audioQuality) res.set('X-Audio-Quality', String(audioQuality));
   if (bitrateKbps > 0) res.set('X-Audio-Bitrate-Kbps', String(bitrateKbps));
-  res.set('X-Stream-Mode', 'DASH-Remuxed-M4A-Seekable-5m-Cache');
+  res.set('X-Stream-Mode', `DASH-Remuxed-${format || 'M4A'}-Seekable-5m-Cache`);
 
   const rangeHeader = req.headers.range;
   if (rangeHeader) {
@@ -528,7 +606,6 @@ function extractTrackList(data) {
 
 function formatTrackItem(item) {
   const durationSec = Number(item.duration || (item.durationMs ? item.durationMs / 1000 : 0));
-  const detected = detectRealAudioFormat();
   const bitrateKbps = calculateRealBitrateKbps(item, Number(item.fileSize || 0), durationSec);
   const artistsList =
     Array.isArray(item.artists) && item.artists.length > 0
@@ -545,8 +622,8 @@ function formatTrackItem(item) {
     durationMs: Math.round(durationSec * 1000),
     artworkUrl: buildCoverUrl(item.album?.cover),
     audioQuality: item.audioQuality || undefined,
-    format: detected.format,
-    mimeType: detected.mimeType,
+    format: item.audioQuality === 'LOSSLESS' || item.audioQuality === 'HI_RES_LOSSLESS' ? 'FLAC' : 'M4A',
+    mimeType: item.audioQuality === 'LOSSLESS' || item.audioQuality === 'HI_RES_LOSSLESS' ? 'audio/flac' : 'audio/mp4',
     bitrateKbps
   };
 }
@@ -559,7 +636,7 @@ app.get('/', (req, res) => {
   res.json({
     status: 'ok',
     service: 'tidal-dash-bridge',
-    outputFormat: 'M4A',
+    outputFormat: 'FLAC (fallback M4A)',
     autoSearchQuery: AUTO_SEARCH_QUERY,
     autoSearchIntervalHours: 2,
     lastAutoSearchAt,
@@ -570,12 +647,11 @@ app.get('/', (req, res) => {
     tidalJwtAutoFetchEnabled: Boolean(TIDAL_JWT_SOURCE_URL),
     cachedTracks: dashCache.size,
     cacheUsedMB: Number((currentCacheBytes / (1024 * 1024)).toFixed(2)),
-    cacheLimitMB: 100,
+    cacheLimitMB: 150,
     cacheTTLMin: 5
   });
 });
 
-// Zero-restart hot update endpoint for Tidal Search JWT
 app.post('/admin/set-token', (req, res) => {
   const secret = process.env.ADMIN_SECRET;
   if (secret && req.headers['x-admin-secret'] !== secret) {
@@ -590,7 +666,6 @@ app.post('/admin/set-token', (req, res) => {
   return res.json({ ok: true, validUntil: new Date(check.expMs).toISOString() });
 });
 
-// 1. Search Endpoint
 app.get('/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
   const countryCode = String(req.query.countryCode || 'US').trim() || 'US';
@@ -634,7 +709,7 @@ app.get('/search', async (req, res) => {
   }
 });
 
-// 2. Stream Endpoint (Always serves M4A)
+// Stream Endpoint (Prioritizes LOSSLESS FLAC, falls back to M4A/AAC)
 app.get('/play/:id', async (req, res) => {
   const id = String(req.params.id || '').trim();
   const targetUrl = String(req.query.url || '').trim();
@@ -654,9 +729,9 @@ app.get('/play/:id', async (req, res) => {
     let meta = {};
 
     if (!streamInfo && id) {
-      // Step 1: hifi.odskyler.com/manifests
+      // Step 1: hifi.odskyler.com/manifests (LOSSLESS -> HI_RES_LOSSLESS -> HI_RES)
       let proxyToken = await getProxyToken(false);
-      for (const q of ['LOSSLESS', 'HI_RES', 'HI_RES_LOSSLESS']) {
+      for (const q of ['LOSSLESS', 'HI_RES_LOSSLESS', 'HI_RES']) {
         if (!proxyToken) break;
         const proxyManifestUrl = `${PROXY_HOST}/manifests?id=${encodeURIComponent(id)}&quality=${q}`;
         try {
@@ -698,7 +773,10 @@ app.get('/play/:id', async (req, res) => {
             }
             const dashInfo = parseDashMpd(await mpdRes.text());
             if (dashInfo && dashInfo.segmentUrls.length > 0) {
-              meta = { audioQuality: q, codec: dashInfo.codec || (Array.isArray(formats) ? formats[0] : '') };
+              meta = {
+                audioQuality: q,
+                codec: dashInfo.codec || (Array.isArray(formats) ? formats[0] : '')
+              };
               streamInfo = dashInfo;
               break;
             }
@@ -731,7 +809,7 @@ app.get('/play/:id', async (req, res) => {
             const parsed = await infoRes.json();
             const extracted = extractStreamInfo(parsed);
             if (extracted) {
-              meta = { ...parsed, codec: extracted.codec || parsed?.codec };
+              meta = { ...parsed, audioQuality: q, codec: extracted.codec || parsed?.codec };
               streamInfo = extracted;
               break;
             }
@@ -755,14 +833,15 @@ app.get('/play/:id', async (req, res) => {
     if (streamInfo.type === 'dash' && Array.isArray(streamInfo.segmentUrls) && streamInfo.segmentUrls.length > 0) {
       const downloadPromise = (async () => {
         const rawCombinedBuffer = await downloadAndCombineDashSegments(streamInfo.segmentUrls, commonHeaders, 20);
-        const seekableBuffer = await remuxToSeekableM4a(rawCombinedBuffer);
-        const contentLength = seekableBuffer.length;
+        const remuxed = await remuxToSeekableAudio(rawCombinedBuffer, streamInfo.codec || meta.codec);
+        const contentLength = remuxed.buffer.length;
         const effectiveDuration = durationSecQuery > 0 ? durationSecQuery : (streamInfo.mpdDurationSec || 0);
         const cacheEntry = {
-          buffer: seekableBuffer,
+          buffer: remuxed.buffer,
           contentLength,
-          mimeType: 'audio/mp4',
-          format: 'M4A',
+          mimeType: remuxed.mimeType,
+          format: remuxed.format,
+          ext: remuxed.ext,
           audioQuality: meta?.audioQuality || '',
           bitrateKbps: calculateRealBitrateKbps(meta, contentLength, effectiveDuration)
         };
@@ -784,15 +863,16 @@ app.get('/play/:id', async (req, res) => {
       return res.status(upstreamRes.status).send('Upstream stream error');
     }
 
+    const flac = isFlacCodec(streamInfo.codec || meta.codec);
     const contentLength = Number(upstreamRes.headers.get('content-length') || 0);
     const realBitrateKbps = calculateRealBitrateKbps(meta, contentLength, durationSecQuery);
     const safeId = String(id || 'track').replace(/[^a-zA-Z0-9_-]/g, '');
 
     res.status(upstreamRes.status);
-    res.set('Content-Type', 'audio/mp4');
-    res.set('Content-Disposition', `inline; filename="${safeId}.m4a"`);
+    res.set('Content-Type', flac ? 'audio/flac' : 'audio/mp4');
+    res.set('Content-Disposition', `inline; filename="${safeId}.${flac ? 'flac' : 'm4a'}"`);
     res.set('Connection', 'keep-alive');
-    res.set('X-Audio-Format', 'M4A');
+    res.set('X-Audio-Format', flac ? 'FLAC' : 'M4A');
     if (meta?.audioQuality) res.set('X-Audio-Quality', String(meta.audioQuality));
     if (realBitrateKbps > 0) res.set('X-Audio-Bitrate-Kbps', String(realBitrateKbps));
     res.set('Accept-Ranges', 'bytes');
