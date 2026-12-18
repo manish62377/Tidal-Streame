@@ -22,7 +22,7 @@ try {
 app.use(cors());
 app.use(express.json());
 
-// ---------------- YOUTUBE SEARCH & COVER FILTER ----------------
+// ---------------- SEARCH & METADATA CLEANING ----------------
 
 const BLOCKED_KEYWORDS = [
   'cover', 'remix', 'slowed', 'reverb', 'karaoke',
@@ -30,7 +30,9 @@ const BLOCKED_KEYWORDS = [
   'acoustic', 'unplugged', 'mashup', 'nightcore', 'sped up', 'chipmunk'
 ];
 
-// YouTube Video ID -> Metadata Cache
+const LABEL_CHANNELS = /(t-series|sony music|zee music|yrf|yash raj|tips|saregama|speed records|universal music|warner music|vevo|topic|lyrics|music india|official)/i;
+
+// Track ID -> Metadata Cache
 const ytMetaCache = new Map();
 
 function cleanTitle(rawTitle) {
@@ -39,6 +41,38 @@ function cleanTitle(rawTitle) {
     .replace(/\s*\|.*$/, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function splitArtists(rawArtistString) {
+  if (!rawArtistString) return ['Unknown Artist'];
+  const parts = String(rawArtistString)
+    .replace(/\s*-\s*Topic$/i, '')
+    .replace(/VEVO$/i, '')
+    .split(/\s*(?:,|&|\band\b|\bfeat\.?\b|\bft\.?\b|\bx\b)\s*/i)
+    .map((a) => a.trim())
+    .filter((a) => a && !LABEL_CHANNELS.test(a));
+
+  return parts.length > 0 ? [...new Set(parts)] : ['Unknown Artist'];
+}
+
+function extractArtistAndTitle(rawTitle, channelName) {
+  const cleanedTitle = cleanTitle(rawTitle);
+
+  // If title is in "Artist - Song Title" or "Song Title - Artist" format
+  if (cleanedTitle.includes(' - ')) {
+    const parts = cleanedTitle.split(' - ').map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      return {
+        title: parts[0],
+        artists: splitArtists(parts.slice(1).join(', '))
+      };
+    }
+  }
+
+  return {
+    title: cleanedTitle || rawTitle,
+    artists: splitArtists(channelName)
+  };
 }
 
 function isOriginalTrack(video) {
@@ -60,6 +94,42 @@ function isOriginalTrack(video) {
 }
 
 async function searchYouTubeMetadata(query, limit = 25) {
+  // 1. Primary: iTunes Search for clean studio metadata (Exact Title + All Credited Artists + Exact Duration)
+  try {
+    const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=${limit}`;
+    const iRes = await fetchWithTimeout(itunesUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 8000);
+    if (iRes.ok) {
+      const iData = await iRes.json();
+      const tracks = iData?.results || [];
+      if (tracks.length > 0) {
+        return tracks.map((t) => {
+          const cleanT = cleanTitle(t.trackName) || t.trackName;
+          const artists = splitArtists(t.artistName);
+          const meta = {
+            id: `it_${t.trackId}`,
+            itunesId: t.trackId,
+            title: cleanT,
+            artists: artists,
+            album: t.collectionName || undefined,
+            durationMs: Number(t.trackTimeMillis || 0),
+            durationSec: Math.round(Number(t.trackTimeMillis || 0) / 1000),
+            artworkUrl: (t.artworkUrl100 || '').replace('100x100', '600x600') || undefined,
+            audioQuality: 'LOSSLESS',
+            format: 'FLAC',
+            mimeType: 'audio/flac',
+            bitrateKbps: 1411,
+            source: 'itunes-metadata'
+          };
+          ytMetaCache.set(meta.id, meta);
+          return meta;
+        });
+      }
+    }
+  } catch (err) {
+    console.warn('[ITUNES-SEARCH] Fallback to YouTube:', err?.message || err);
+  }
+
+  // 2. Fallback: YouTube metadata with label-stripping and multi-artist parsing
   try {
     const result = await ytSearch(`${query} official audio`);
     const videos = result.videos || [];
@@ -68,17 +138,16 @@ async function searchYouTubeMetadata(query, limit = 25) {
     const finalList = (filtered.length > 0 ? filtered : videos).slice(0, limit);
 
     return finalList.map((v) => {
-      const artist = String(v.author?.name || 'Unknown Artist')
-        .replace(/\s*-\s*Topic$/i, '')
-        .replace(/VEVO$/i, '')
-        .trim();
-      const title = cleanTitle(v.title);
+      const { title, artists } = extractArtistAndTitle(v.title, v.author?.name);
+      const finalArtists = (artists.length === 1 && artists[0] === 'Unknown Artist')
+        ? splitArtists(query)
+        : artists;
 
       const meta = {
         id: `yt_${v.videoId}`,
         ytId: v.videoId,
-        title: title || v.title,
-        artists: [artist],
+        title: title,
+        artists: finalArtists,
         album: undefined,
         durationMs: Math.round((v.seconds || 0) * 1000),
         durationSec: v.seconds || 0,
@@ -134,7 +203,6 @@ async function resolveViaMusicBrainz(title, artist, targetDurationSec, debugLog 
     const recordings = data?.recordings || [];
     if (recordings.length === 0) return null;
 
-    // Pick best duration match if available
     let best = recordings[0];
     if (targetDurationSec > 0) {
       best = recordings.find(r => r.length && Math.abs((r.length / 1000) - targetDurationSec) <= 6) || recordings[0];
@@ -142,7 +210,6 @@ async function resolveViaMusicBrainz(title, artist, targetDurationSec, debugLog 
 
     if (!best?.id) return null;
 
-    // Fetch URL relations for the recording to check for a direct Tidal link
     const mbDetailUrl = `https://musicbrainz.org/ws/2/recording/${encodeURIComponent(best.id)}?inc=url-rels&fmt=json`;
     const relRes = await fetchWithTimeout(mbDetailUrl, { headers: mbHeaders }, 10000);
     if (debugLog) debugLog.push({ step: 'musicbrainz_rels', status: relRes.status, mbid: best.id });
@@ -164,16 +231,37 @@ async function resolveViaMusicBrainz(title, artist, targetDurationSec, debugLog 
   return null;
 }
 
-async function resolveTidalTrackId(title, artist, targetDurationSec, rawYtId = '', debugLog = null) {
-  const cleanYtId = String(rawYtId || '').replace(/^yt_/, '').trim();
-  const cleanQ = `${artist || ''} ${title || ''}`.trim();
+async function resolveTidalTrackId(title, artist, targetDurationSec, rawId = '', debugLog = null) {
+  const cleanId = String(rawId || '').trim();
   const browserHeaders = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
   };
 
-  // Method 1: Song.link web page directly via YouTube ID
-  if (cleanYtId && cleanYtId.length >= 6) {
+  // Method 0: Direct Song.link via iTunes ID (it_123456789)
+  if (cleanId.startsWith('it_')) {
+    const itunesTrackId = cleanId.replace(/^it_/, '').trim();
+    try {
+      const applePageUrl = `https://song.link/i/${encodeURIComponent(itunesTrackId)}`;
+      const sRes = await fetchWithTimeout(applePageUrl, { headers: browserHeaders }, 12000);
+      const html = await sRes.text();
+      if (debugLog) debugLog.push({ step: 'songlink_page_direct_apple', status: sRes.status, trackId: itunesTrackId, len: html.length });
+
+      if (sRes.ok) {
+        const tidalId = extractTidalIdFromHtml(html);
+        if (tidalId) {
+          console.log(`[RESOLVER] Matched Direct iTunes ${itunesTrackId} -> Tidal ID ${tidalId}`);
+          return tidalId;
+        }
+      }
+    } catch (err) {
+      if (debugLog) debugLog.push({ step: 'songlink_page_direct_apple', error: err?.message || String(err) });
+    }
+  }
+
+  // Method 1: Song.link web page directly via YouTube ID (yt_xxxxxxxxxxx)
+  const cleanYtId = cleanId.replace(/^yt_/, '').trim();
+  if (cleanYtId && !cleanId.startsWith('it_') && cleanYtId.length >= 6) {
     try {
       const pageUrl = `https://song.link/y/${encodeURIComponent(cleanYtId)}`;
       const res = await fetchWithTimeout(pageUrl, { headers: browserHeaders }, 12000);
@@ -193,6 +281,7 @@ async function resolveTidalTrackId(title, artist, targetDurationSec, rawYtId = '
   }
 
   // Method 2: iTunes Search -> Song.link web page via Apple Music Track ID
+  const cleanQ = `${artist || ''} ${title || ''}`.trim();
   if (cleanQ) {
     try {
       const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(cleanQ)}&entity=song&limit=5`;
@@ -613,9 +702,9 @@ app.get('/', (req, res) => {
   cleanupExpiredCache();
   res.json({
     status: 'ok',
-    service: 'youtube-search-tidal-dash-bridge',
-    searchProvider: 'YouTube (yt-search, no token required)',
-    idResolver: 'Song.link Web Page (YT) + iTunes -> Song.link Web Page (Apple) + MusicBrainz Backup',
+    service: 'itunes-youtube-tidal-dash-bridge',
+    searchProvider: 'iTunes Search (Primary) + YouTube (Fallback, multi-artist parsed)',
+    idResolver: 'Song.link Direct (Apple) + Song.link (YT) + iTunes -> Song.link + MusicBrainz Backup',
     streamProvider: 'Tidal (hifi.odskyler.com/manifests)',
     outputFormat: 'FLAC (fallback M4A)',
     proxyManifestTokenReady: Boolean(activeProxyToken),
@@ -628,7 +717,7 @@ app.get('/', (req, res) => {
   });
 });
 
-// SEARCH: Powered by YouTube (no Tidal search token needed)
+// SEARCH: iTunes-first with clean title + all credited artists (no label clutter)
 app.get('/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
   const debug = req.query.debug === '1';
@@ -636,7 +725,7 @@ app.get('/search', async (req, res) => {
 
   try {
     const list = await searchYouTubeMetadata(q, 25);
-    return res.json(debug ? { source: 'youtube-metadata', count: list.length, sample: list[0] } : list);
+    return res.json(debug ? { source: list[0]?.source || 'none', count: list.length, sample: list[0] } : list);
   } catch (err) {
     console.error('[SEARCH] Exception:', err?.message || err);
     return res.json(debug ? { query: q, error: String(err?.message || err) } : []);
@@ -677,7 +766,7 @@ app.get('/play/:id', async (req, res) => {
 
       if (!tidalId) {
         return res.status(404).json({
-          error: 'Could not map YouTube metadata to a Tidal Track ID',
+          error: 'Could not map metadata to a Tidal Track ID',
           rawId,
           title: searchTitle,
           artist: searchArtist,
