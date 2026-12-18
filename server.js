@@ -22,6 +22,158 @@ try {
 app.use(cors());
 app.use(express.json());
 
+// ---------------- SECURITY: RATE LIMITER & URL FILTER ----------------
+
+const rateLimitMap = new Map();
+const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 min
+const RATE_LIMIT_MAX_REQ = 60; // max 60 req/min per IP
+
+function rateLimiter(req, res, next) {
+  const ip = (req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown')
+    .split(',')[0]
+    .trim();
+  const now = Date.now();
+  let entry = rateLimitMap.get(ip);
+
+  if (!entry || now > entry.resetAt) {
+    entry = { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS };
+    rateLimitMap.set(ip, entry);
+    return next();
+  }
+
+  entry.count += 1;
+  if (entry.count > RATE_LIMIT_MAX_REQ) {
+    return res.status(429).json({ error: 'Too many requests. Please slow down.' });
+  }
+  return next();
+}
+
+// SSRF protection for optional ?url= query parameter
+const ALLOWED_STREAM_HOSTS = /(^|\.)(tidal\.com|odskyler\.com|audio\.tidal\.com|sp-ad-cf\.audio\.tidal\.com|lgf\.audio\.tidal\.com)$/i;
+function isAllowedStreamUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    return ALLOWED_STREAM_HOSTS.test(parsed.hostname);
+  } catch (_) {
+    return false;
+  }
+}
+
+// Apply rate limiter to /search and /play; keep / open for UptimeRobot ping
+app.use(['/search', '/play'], rateLimiter);
+
+// Periodic cleanup for rateLimitMap
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, entry] of rateLimitMap.entries()) {
+    if (now > entry.resetAt) rateLimitMap.delete(ip);
+  }
+}, 60 * 1000).unref();
+
+// ---------------- CACHES: TIDAL ID (20MB), FAILED ID (30m), SEARCH (30m) ----------------
+
+// 1. Tidal ID Cache (20 MB LRU limit)
+const tidalIdCache = new Map();
+const MAX_TIDAL_ID_CACHE_BYTES = 20 * 1024 * 1024; // 20 MB
+let currentTidalIdCacheBytes = 0;
+
+function estimateEntryBytes(key, value) {
+  return 96 + (String(key).length + String(value).length) * 2;
+}
+
+function getCachedTidalId(key) {
+  if (!key || !tidalIdCache.has(key)) return null;
+  const val = tidalIdCache.get(key);
+  tidalIdCache.delete(key);
+  tidalIdCache.set(key, val);
+  return val;
+}
+
+function setCachedTidalId(key, value) {
+  if (!key || !value) return;
+  const k = String(key);
+  const v = String(value);
+  const bytes = estimateEntryBytes(k, v);
+
+  if (tidalIdCache.has(k)) {
+    const oldVal = tidalIdCache.get(k);
+    currentTidalIdCacheBytes -= estimateEntryBytes(k, oldVal);
+    tidalIdCache.delete(k);
+  }
+
+  while (currentTidalIdCacheBytes + bytes > MAX_TIDAL_ID_CACHE_BYTES && tidalIdCache.size > 0) {
+    const oldestKey = tidalIdCache.keys().next().value;
+    const oldestVal = tidalIdCache.get(oldestKey);
+    currentTidalIdCacheBytes -= estimateEntryBytes(oldestKey, oldestVal);
+    tidalIdCache.delete(oldestKey);
+  }
+
+  tidalIdCache.set(k, v);
+  currentTidalIdCacheBytes += bytes;
+}
+
+// 2. Failed ID Cache (30 min TTL so genuinely missing tracks fail fast, then retry later)
+const failedIdCache = new Map();
+const FAILED_ID_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const MAX_FAILED_IDS = 5000;
+
+function isFailedIdCached(key) {
+  if (!key) return false;
+  const expiresAt = failedIdCache.get(key);
+  if (!expiresAt) return false;
+  if (Date.now() > expiresAt) {
+    failedIdCache.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function markFailedId(key) {
+  if (!key) return;
+  if (failedIdCache.size >= MAX_FAILED_IDS) {
+    const oldestKey = failedIdCache.keys().next().value;
+    failedIdCache.delete(oldestKey);
+  }
+  failedIdCache.set(key, Date.now() + FAILED_ID_TTL_MS);
+}
+
+// 3. Search Cache (30 min TTL)
+const searchCache = new Map();
+const SEARCH_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const MAX_SEARCH_CACHE_ENTRIES = 500;
+
+function getCachedSearch(query) {
+  const key = query.toLowerCase().trim();
+  const entry = searchCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    searchCache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+function setCachedSearch(query, data) {
+  const key = query.toLowerCase().trim();
+  if (searchCache.size >= MAX_SEARCH_CACHE_ENTRIES) {
+    const oldestKey = searchCache.keys().next().value;
+    searchCache.delete(oldestKey);
+  }
+  searchCache.set(key, { data, expiresAt: Date.now() + SEARCH_CACHE_TTL_MS });
+}
+
+// Periodic cleanup for TTL caches
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, exp] of failedIdCache.entries()) {
+    if (now > exp) failedIdCache.delete(k);
+  }
+  for (const [k, entry] of searchCache.entries()) {
+    if (now > entry.expiresAt) searchCache.delete(k);
+  }
+}, 5 * 60 * 1000).unref();
+
 // ---------------- SEARCH & METADATA CLEANING ----------------
 
 const BLOCKED_KEYWORDS = [
@@ -58,7 +210,6 @@ function splitArtists(rawArtistString) {
 function extractArtistAndTitle(rawTitle, channelName) {
   const cleanedTitle = cleanTitle(rawTitle);
 
-  // If title is in "Artist - Song Title" or "Song Title - Artist" format
   if (cleanedTitle.includes(' - ')) {
     const parts = cleanedTitle.split(' - ').map((p) => p.trim()).filter(Boolean);
     if (parts.length >= 2) {
@@ -94,7 +245,10 @@ function isOriginalTrack(video) {
 }
 
 async function searchYouTubeMetadata(query, limit = 25) {
-  // 1. Primary: iTunes Search for clean studio metadata (Exact Title + All Credited Artists + Exact Duration)
+  const cached = getCachedSearch(query);
+  if (cached) return cached;
+
+  // 1. Primary: iTunes Search for clean studio metadata
   try {
     const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=${limit}`;
     const iRes = await fetchWithTimeout(itunesUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 8000);
@@ -102,7 +256,7 @@ async function searchYouTubeMetadata(query, limit = 25) {
       const iData = await iRes.json();
       const tracks = iData?.results || [];
       if (tracks.length > 0) {
-        return tracks.map((t) => {
+        const list = tracks.map((t) => {
           const cleanT = cleanTitle(t.trackName) || t.trackName;
           const artists = splitArtists(t.artistName);
           const meta = {
@@ -123,13 +277,15 @@ async function searchYouTubeMetadata(query, limit = 25) {
           ytMetaCache.set(meta.id, meta);
           return meta;
         });
+        setCachedSearch(query, list);
+        return list;
       }
     }
   } catch (err) {
     console.warn('[ITUNES-SEARCH] Fallback to YouTube:', err?.message || err);
   }
 
-  // 2. Fallback: YouTube metadata with label-stripping and multi-artist parsing
+  // 2. Fallback: YouTube metadata
   try {
     const result = await ytSearch(`${query} official audio`);
     const videos = result.videos || [];
@@ -137,7 +293,7 @@ async function searchYouTubeMetadata(query, limit = 25) {
     const filtered = videos.filter(isOriginalTrack);
     const finalList = (filtered.length > 0 ? filtered : videos).slice(0, limit);
 
-    return finalList.map((v) => {
+    const list = finalList.map((v) => {
       const { title, artists } = extractArtistAndTitle(v.title, v.author?.name);
       const finalArtists = (artists.length === 1 && artists[0] === 'Unknown Artist')
         ? splitArtists(query)
@@ -163,13 +319,15 @@ async function searchYouTubeMetadata(query, limit = 25) {
       ytMetaCache.set(v.videoId, meta);
       return meta;
     });
+    if (list.length > 0) setCachedSearch(query, list);
+    return list;
   } catch (err) {
     console.error('[YT-SEARCH] Error:', err?.message || err);
     return [];
   }
 }
 
-// ---------------- TIDAL ID RESOLVER (SONG.LINK + ITUNES + MUSICBRAINZ) ----------------
+// ---------------- PARALLEL TIDAL ID RESOLVER (WITH ABORT CONTROLLER) ----------------
 
 function extractTidalIdFromHtml(html) {
   if (!html) return null;
@@ -182,7 +340,7 @@ function extractTidalIdFromHtml(html) {
   return null;
 }
 
-async function resolveViaMusicBrainz(title, artist, targetDurationSec, debugLog = null) {
+async function resolveViaMusicBrainz(title, artist, targetDurationSec, debugLog = null, externalSignal = null) {
   if (!title) return null;
   const mbHeaders = {
     'User-Agent': 'TidalDashBridge/1.0 (https://tidal-streame.onrender.com)',
@@ -195,7 +353,7 @@ async function resolveViaMusicBrainz(title, artist, targetDurationSec, debugLog 
       queryParts.push(`artist:"${artist}"`);
     }
     const mbSearchUrl = `https://musicbrainz.org/ws/2/recording/?query=${encodeURIComponent(queryParts.join(' AND '))}&fmt=json&limit=5`;
-    const res = await fetchWithTimeout(mbSearchUrl, { headers: mbHeaders }, 10000);
+    const res = await fetchWithTimeout(mbSearchUrl, { headers: mbHeaders }, 6000, externalSignal);
     if (debugLog) debugLog.push({ step: 'musicbrainz_search', status: res.status });
     if (!res.ok) return null;
 
@@ -211,7 +369,7 @@ async function resolveViaMusicBrainz(title, artist, targetDurationSec, debugLog 
     if (!best?.id) return null;
 
     const mbDetailUrl = `https://musicbrainz.org/ws/2/recording/${encodeURIComponent(best.id)}?inc=url-rels&fmt=json`;
-    const relRes = await fetchWithTimeout(mbDetailUrl, { headers: mbHeaders }, 10000);
+    const relRes = await fetchWithTimeout(mbDetailUrl, { headers: mbHeaders }, 6000, externalSignal);
     if (debugLog) debugLog.push({ step: 'musicbrainz_rels', status: relRes.status, mbid: best.id });
     if (!relRes.ok) return null;
 
@@ -226,104 +384,119 @@ async function resolveViaMusicBrainz(title, artist, targetDurationSec, debugLog 
       }
     }
   } catch (err) {
-    if (debugLog) debugLog.push({ step: 'musicbrainz', error: err?.message || String(err) });
+    if (debugLog && err?.name !== 'AbortError') {
+      debugLog.push({ step: 'musicbrainz', error: err?.message || String(err) });
+    }
   }
   return null;
 }
 
 async function resolveTidalTrackId(title, artist, targetDurationSec, rawId = '', debugLog = null) {
   const cleanId = String(rawId || '').trim();
+
+  // 1. Check 20 MB LRU Cache
+  const cached = getCachedTidalId(cleanId);
+  if (cached) return cached;
+
+  // 2. Check Failed ID Cache (30 min TTL)
+  if (isFailedIdCached(cleanId)) {
+    if (debugLog) debugLog.push({ step: 'failed_id_cache', hit: true });
+    return null;
+  }
+
   const browserHeaders = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
   };
 
-  // Method 0: Direct Song.link via iTunes ID (it_123456789)
+  // Shared AbortController so losing workers are immediately cancelled
+  const groupController = new AbortController();
+  const signal = groupController.signal;
+  const tasks = [];
+
+  // Worker 0: Direct Song.link via iTunes ID (it_123456789)
   if (cleanId.startsWith('it_')) {
     const itunesTrackId = cleanId.replace(/^it_/, '').trim();
-    try {
+    tasks.push((async () => {
       const applePageUrl = `https://song.link/i/${encodeURIComponent(itunesTrackId)}`;
-      const sRes = await fetchWithTimeout(applePageUrl, { headers: browserHeaders }, 12000);
+      const sRes = await fetchWithTimeout(applePageUrl, { headers: browserHeaders }, 7000, signal);
       const html = await sRes.text();
-      if (debugLog) debugLog.push({ step: 'songlink_page_direct_apple', status: sRes.status, trackId: itunesTrackId, len: html.length });
-
-      if (sRes.ok) {
-        const tidalId = extractTidalIdFromHtml(html);
-        if (tidalId) {
-          console.log(`[RESOLVER] Matched Direct iTunes ${itunesTrackId} -> Tidal ID ${tidalId}`);
-          return tidalId;
-        }
-      }
-    } catch (err) {
-      if (debugLog) debugLog.push({ step: 'songlink_page_direct_apple', error: err?.message || String(err) });
-    }
+      if (debugLog) debugLog.push({ step: 'songlink_direct_apple', status: sRes.status, trackId: itunesTrackId });
+      const tidalId = sRes.ok ? extractTidalIdFromHtml(html) : null;
+      if (!tidalId) throw new Error('Direct Apple song.link missed');
+      console.log(`[RESOLVER-FAST] Won by Direct iTunes -> Tidal ID ${tidalId}`);
+      return tidalId;
+    })());
   }
 
-  // Method 1: Song.link web page directly via YouTube ID (yt_xxxxxxxxxxx)
+  // Worker 1: Direct Song.link via YouTube ID (yt_xxxxxxxxxxx)
   const cleanYtId = cleanId.replace(/^yt_/, '').trim();
   if (cleanYtId && !cleanId.startsWith('it_') && cleanYtId.length >= 6) {
-    try {
+    tasks.push((async () => {
       const pageUrl = `https://song.link/y/${encodeURIComponent(cleanYtId)}`;
-      const res = await fetchWithTimeout(pageUrl, { headers: browserHeaders }, 12000);
+      const res = await fetchWithTimeout(pageUrl, { headers: browserHeaders }, 7000, signal);
       const html = await res.text();
-      if (debugLog) debugLog.push({ step: 'songlink_page_yt', status: res.status, len: html.length });
-
-      if (res.ok) {
-        const tidalId = extractTidalIdFromHtml(html);
-        if (tidalId) {
-          console.log(`[RESOLVER] Matched YouTube ${cleanYtId} -> Tidal ID ${tidalId} via song.link page`);
-          return tidalId;
-        }
-      }
-    } catch (err) {
-      if (debugLog) debugLog.push({ step: 'songlink_page_yt', error: err?.message || String(err) });
-    }
+      if (debugLog) debugLog.push({ step: 'songlink_yt', status: res.status });
+      const tidalId = res.ok ? extractTidalIdFromHtml(html) : null;
+      if (!tidalId) throw new Error('YT song.link missed');
+      console.log(`[RESOLVER-FAST] Won by YouTube song.link -> Tidal ID ${tidalId}`);
+      return tidalId;
+    })());
   }
 
-  // Method 2: iTunes Search -> Song.link web page via Apple Music Track ID
+  // Worker 2: iTunes Search -> Song.link Apple ID
   const cleanQ = `${artist || ''} ${title || ''}`.trim();
   if (cleanQ) {
-    try {
+    tasks.push((async () => {
       const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(cleanQ)}&entity=song&limit=5`;
-      const iRes = await fetchWithTimeout(itunesUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 8000);
-      const iText = await iRes.text();
-      if (debugLog) debugLog.push({ step: 'itunes', status: iRes.status });
+      const iRes = await fetchWithTimeout(itunesUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 6000, signal);
+      if (!iRes.ok) throw new Error('iTunes search failed');
+      const iData = await iRes.json();
+      const tracks = iData?.results || [];
+      if (tracks.length === 0) throw new Error('iTunes returned no tracks');
 
-      if (iRes.ok) {
-        const iData = JSON.parse(iText);
-        const tracks = iData?.results || [];
-        if (tracks.length > 0) {
-          let best = tracks[0];
-          if (targetDurationSec > 0) {
-            best = tracks.find(t => Math.abs((t.trackTimeMillis || 0) / 1000 - targetDurationSec) <= 5) || tracks[0];
-          }
-
-          if (best?.trackId) {
-            const applePageUrl = `https://song.link/i/${encodeURIComponent(best.trackId)}`;
-            const sRes = await fetchWithTimeout(applePageUrl, { headers: browserHeaders }, 12000);
-            const html = await sRes.text();
-            if (debugLog) debugLog.push({ step: 'songlink_page_apple', status: sRes.status, trackId: best.trackId, len: html.length });
-
-            if (sRes.ok) {
-              const tidalId = extractTidalIdFromHtml(html);
-              if (tidalId) {
-                console.log(`[RESOLVER] Matched iTunes ${best.trackId} -> Tidal ID ${tidalId} via song.link page`);
-                return tidalId;
-              }
-            }
-          }
-        }
+      let best = tracks[0];
+      if (targetDurationSec > 0) {
+        best = tracks.find(t => Math.abs((t.trackTimeMillis || 0) / 1000 - targetDurationSec) <= 5) || tracks[0];
       }
-    } catch (err) {
-      if (debugLog) debugLog.push({ step: 'itunes_songlink_page', error: err?.message || String(err) });
-    }
+      if (!best?.trackId) throw new Error('No Apple trackId');
+
+      const applePageUrl = `https://song.link/i/${encodeURIComponent(best.trackId)}`;
+      const sRes = await fetchWithTimeout(applePageUrl, { headers: browserHeaders }, 7000, signal);
+      const html = await sRes.text();
+      if (debugLog) debugLog.push({ step: 'itunes_search_songlink', status: sRes.status, trackId: best.trackId });
+      const tidalId = sRes.ok ? extractTidalIdFromHtml(html) : null;
+      if (!tidalId) throw new Error('iTunes->song.link missed');
+      console.log(`[RESOLVER-FAST] Won by iTunes Search -> Tidal ID ${tidalId}`);
+      return tidalId;
+    })());
   }
 
-  // Method 3: MusicBrainz Backup (free, no token)
-  const mbTidalId = await resolveViaMusicBrainz(title, artist, targetDurationSec, debugLog);
-  if (mbTidalId) return mbTidalId;
+  // Worker 3: MusicBrainz API (free backup)
+  if (title) {
+    tasks.push((async () => {
+      const mbTidalId = await resolveViaMusicBrainz(title, artist, targetDurationSec, debugLog, signal);
+      if (!mbTidalId) throw new Error('MusicBrainz missed');
+      console.log(`[RESOLVER-FAST] Won by MusicBrainz -> Tidal ID ${mbTidalId}`);
+      return mbTidalId;
+    })());
+  }
 
-  return null;
+  if (tasks.length === 0) {
+    markFailedId(cleanId);
+    return null;
+  }
+
+  try {
+    const winningTidalId = await Promise.any(tasks);
+    groupController.abort(); // Immediately cancel remaining workers
+    if (cleanId && winningTidalId) setCachedTidalId(cleanId, winningTidalId);
+    return winningTidalId;
+  } catch (_) {
+    groupController.abort();
+    markFailedId(cleanId);
+    return null;
+  }
 }
 
 // ---------------- PROXY TOKEN HELPER (AUTO-REFRESHING) ----------------
@@ -376,7 +549,7 @@ async function getProxyToken(forceRefresh = false) {
   return pendingProxyTokenPromise;
 }
 
-// ---------------- CACHE & UTILS ----------------
+// ---------------- AUDIO CACHE & UTILS ----------------
 
 const dashCache = new Map();
 const activeDownloads = new Map();
@@ -424,13 +597,28 @@ function setCachedDash(id, entry) {
 
 setInterval(cleanupExpiredCache, 60 * 1000).unref();
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15000, externalSignal = null) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let onExternalAbort = null;
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort();
+    } else {
+      onExternalAbort = () => controller.abort();
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
   try {
     return await fetch(url, { ...options, signal: controller.signal });
   } finally {
     clearTimeout(timer);
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -641,7 +829,7 @@ async function remuxToSeekableAudio(inputBuffer, codec) {
   }
 }
 
-async function downloadAndCombineDashSegments(segmentUrls, headers, concurrency = 20) {
+async function downloadAndCombineDashSegments(segmentUrls, headers, concurrency = 25) {
   const results = new Array(segmentUrls.length);
   for (let i = 0; i < segmentUrls.length; i += concurrency) {
     const batch = segmentUrls.slice(i, i + concurrency);
@@ -704,20 +892,22 @@ app.get('/', (req, res) => {
     status: 'ok',
     service: 'itunes-youtube-tidal-dash-bridge',
     searchProvider: 'iTunes Search (Primary) + YouTube (Fallback, multi-artist parsed)',
-    idResolver: 'Song.link Direct (Apple) + Song.link (YT) + iTunes -> Song.link + MusicBrainz Backup',
+    idResolver: 'Parallel (Promise.any + AbortController): Song.link Direct/YT/Apple + MusicBrainz',
     streamProvider: 'Tidal (hifi.odskyler.com/manifests)',
     outputFormat: 'FLAC (fallback M4A)',
     proxyManifestTokenReady: Boolean(activeProxyToken),
     proxyManifestTokenValidUntil: proxyTokenExpiresAt ? new Date(proxyTokenExpiresAt).toISOString() : null,
-    cachedTracks: dashCache.size,
-    ytMetaCached: ytMetaCache.size,
-    cacheUsedMB: Number((currentCacheBytes / (1024 * 1024)).toFixed(2)),
-    cacheLimitMB: 150,
-    cacheTTLMin: 5
+    audioCachedTracks: dashCache.size,
+    audioCacheUsedMB: Number((currentCacheBytes / (1024 * 1024)).toFixed(2)),
+    audioCacheLimitMB: 150,
+    tidalIdCachedCount: tidalIdCache.size,
+    tidalIdCacheUsedMB: Number((currentTidalIdCacheBytes / (1024 * 1024)).toFixed(4)),
+    tidalIdCacheLimitMB: 20,
+    failedIdCachedCount: failedIdCache.size,
+    searchCachedQueries: searchCache.size
   });
 });
 
-// SEARCH: iTunes-first with clean title + all credited artists (no label clutter)
 app.get('/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
   const debug = req.query.debug === '1';
@@ -728,18 +918,22 @@ app.get('/search', async (req, res) => {
     return res.json(debug ? { source: list[0]?.source || 'none', count: list.length, sample: list[0] } : list);
   } catch (err) {
     console.error('[SEARCH] Exception:', err?.message || err);
-    return res.json(debug ? { query: q, error: String(err?.message || err) } : []);
+    return res.json(debug ? { query: q, error: 'Search failed' } : []);
   }
 });
 
-// PLAY: Streams LOSSLESS FLAC from hifi.odskyler.com/manifests
 app.get('/play/:id', async (req, res) => {
   const rawId = String(req.params.id || '').trim();
   const targetUrl = String(req.query.url || '').trim();
   let durationSecQuery = Number(req.query.durationSec || 0);
   const titleQuery = String(req.query.title || '').trim();
   const artistQuery = String(req.query.artist || '').trim();
+  const showDebug = req.query.debug === '1';
   const debugLog = [];
+
+  if (targetUrl && !isAllowedStreamUrl(targetUrl)) {
+    return res.status(400).json({ error: 'Invalid or disallowed stream URL' });
+  }
 
   try {
     if (rawId && !targetUrl) {
@@ -765,13 +959,11 @@ app.get('/play/:id', async (req, res) => {
       }
 
       if (!tidalId) {
-        return res.status(404).json({
-          error: 'Could not map metadata to a Tidal Track ID',
-          rawId,
-          title: searchTitle,
-          artist: searchArtist,
-          debug: debugLog
-        });
+        return res.status(404).json(
+          showDebug
+            ? { error: 'Could not map metadata to a Tidal Track ID', rawId, title: searchTitle, artist: searchArtist, debug: debugLog }
+            : { error: 'Track not found on Tidal' }
+        );
       }
     }
 
@@ -837,11 +1029,11 @@ app.get('/play/:id', async (req, res) => {
     }
 
     if (!streamInfo) {
-      return res.status(404).json({
-        error: 'High quality stream URL not available from upstream',
-        id: tidalId || rawId,
-        debug: debugLog
-      });
+      return res.status(404).json(
+        showDebug
+          ? { error: 'High quality stream URL not available from upstream', id: tidalId || rawId, debug: debugLog }
+          : { error: 'Stream unavailable' }
+      );
     }
 
     const commonHeaders = {
@@ -852,7 +1044,7 @@ app.get('/play/:id', async (req, res) => {
 
     if (streamInfo.type === 'dash' && Array.isArray(streamInfo.segmentUrls) && streamInfo.segmentUrls.length > 0) {
       const downloadPromise = (async () => {
-        const rawCombinedBuffer = await downloadAndCombineDashSegments(streamInfo.segmentUrls, commonHeaders, 20);
+        const rawCombinedBuffer = await downloadAndCombineDashSegments(streamInfo.segmentUrls, commonHeaders, 25);
         const remuxed = await remuxToSeekableAudio(rawCombinedBuffer, streamInfo.codec || meta.codec);
         const contentLength = remuxed.buffer.length;
         const effectiveDuration = durationSecQuery > 0 ? durationSecQuery : (streamInfo.mpdDurationSec || 0);
