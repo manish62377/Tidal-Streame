@@ -5,17 +5,13 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const ytSearch = require('yt-search'); // npm install yt-search
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const FRONTEND_URL = 'https://tidal.odskyler.com';
 const TIDAL_API = 'https://api.tidal.com/v1';
 const PROXY_HOST = 'https://hifi.odskyler.com';
-
-const TIDAL_JWT_SOURCE_URL = process.env.TIDAL_JWT_SOURCE_URL || '';
-
-const AUTO_SEARCH_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2 hours
-const AUTO_SEARCH_QUERY = 'Barsaat Banjaare Roni';
 
 let FFMPEG_PATH = 'ffmpeg';
 try {
@@ -24,153 +20,162 @@ try {
   FFMPEG_PATH = 'ffmpeg';
 }
 
-const HARDCODED_TIDAL_JWT =
-  'Bearer eyJraWQiOiJ2OU1GbFhqWSIsImFsZyI6IkVTMjU2In0.eyJ0eXBlIjoibzJfYWNjZXNzIiwic2NvcGUiOiIiLCJnVmVyIjowLCJzVmVyIjowLCJjaWQiOjEzNTU3LCJhdCI6IklOVEVSTkFMIiwiZXhwIjoxNzk3NTQxNzAxLCJpc3MiOiJodHRwczovL2F1dGgudGlkYWwuY29tL3YxIn0.iICubnNJAqQ3b1RUoQcq21mIeGpIE13dBW1A4JnSxnbx07KXh4gDzp0ZKxsrhk934VByzkR5PsaXMg3BoqNyvA';
-
 app.use(cors());
 app.use(express.json());
 
-// ---------------- TOKEN HELPERS ----------------
+// ---------------- YOUTUBE SEARCH & COVER FILTER ----------------
 
-function decodeJwtPayload(authHeaderOrToken) {
+const BLOCKED_KEYWORDS = [
+  'cover', 'remix', 'slowed', 'reverb', 'karaoke',
+  'instrumental', 'lofi', 'lo-fi', '8d audio', 'live at',
+  'acoustic', 'unplugged', 'mashup', 'nightcore', 'sped up', 'chipmunk'
+];
+
+// YouTube Video ID -> Metadata Cache (taaki /play/:ytId par turant details mil jayein)
+const ytMetaCache = new Map();
+
+function cleanTitle(rawTitle) {
+  return String(rawTitle || '')
+    .replace(/\s*[\(\[]\s*(official\s*(music\s*)?(video|audio)|lyric(s|al)?(\s*video)?|full\s*(song|audio|video)|4k|hd|hq)\s*[\)\]]\s*/gi, ' ')
+    .replace(/\s*\|.*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isOriginalTrack(video) {
+  const title = (video.title || '').toLowerCase();
+  const author = (video.author?.name || '').toLowerCase();
+
+  for (const word of BLOCKED_KEYWORDS) {
+    if (title.includes(word)) return false;
+  }
+
+  const isOfficial =
+    author.includes('topic') ||
+    author.includes('vevo') ||
+    title.includes('official audio') ||
+    title.includes('official music video');
+
+  const validDuration = video.seconds >= 60 && video.seconds <= 600;
+  return validDuration && (isOfficial || !title.includes('cover'));
+}
+
+async function searchYouTubeMetadata(query, limit = 25) {
   try {
-    const raw = String(authHeaderOrToken || '').replace(/^Bearer\s+/i, '').trim();
-    const parts = raw.split('.');
-    if (parts.length !== 3) return null;
-    const jsonStr = Buffer.from(parts[1], 'base64url').toString('utf8');
-    const payload = JSON.parse(jsonStr);
-    return payload && typeof payload === 'object' ? payload : null;
-  } catch {
-    return null;
+    const result = await ytSearch(`${query} official audio`);
+    const videos = result.videos || [];
+
+    const filtered = videos.filter(isOriginalTrack);
+    const finalList = (filtered.length > 0 ? filtered : videos).slice(0, limit);
+
+    return finalList.map((v) => {
+      const artist = String(v.author?.name || 'Unknown Artist')
+        .replace(/\s*-\s*Topic$/i, '')
+        .replace(/VEVO$/i, '')
+        .trim();
+      const title = cleanTitle(v.title);
+
+      const meta = {
+        id: `yt_${v.videoId}`,
+        ytId: v.videoId,
+        title: title || v.title,
+        artists: [artist],
+        album: undefined,
+        durationMs: Math.round((v.seconds || 0) * 1000),
+        durationSec: v.seconds || 0,
+        artworkUrl: v.thumbnail || v.image || undefined,
+        audioQuality: 'LOSSLESS',
+        format: 'FLAC',
+        mimeType: 'audio/flac',
+        bitrateKbps: 1411,
+        source: 'youtube-metadata'
+      };
+
+      ytMetaCache.set(meta.id, meta);
+      ytMetaCache.set(v.videoId, meta);
+      return meta;
+    });
+  } catch (err) {
+    console.error('[YT-SEARCH] Error:', err?.message || err);
+    return [];
   }
 }
 
-function parseJwtExpiryMs(authHeaderOrToken) {
-  const payload = decodeJwtPayload(authHeaderOrToken);
-  return payload?.exp ? Number(payload.exp) * 1000 : 0;
-}
+// ---------------- TIDAL ID RESOLVER (NO SEARCH TOKEN NEEDED) ----------------
 
-function validateTidalJwt(token) {
-  const raw = String(token || '').replace(/^Bearer\s+/i, '').trim();
-  if (!raw) return { valid: false, reason: 'Empty token' };
-  const parts = raw.split('.');
-  if (parts.length !== 3) return { valid: false, reason: 'Not a JWT format' };
-  const payload = decodeJwtPayload(raw);
-  if (!payload) return { valid: false, reason: 'Invalid JWT payload' };
-  const now = Date.now();
-  const expMs = payload.exp ? Number(payload.exp) * 1000 : 0;
-  if (expMs > 0 && expMs <= now + 60 * 1000) {
-    return { valid: false, reason: 'JWT token expired or expiring within 1m' };
-  }
-  return { valid: true, token: raw, expMs: expMs > now ? expMs : now + 50 * 60 * 1000 };
-}
+async function resolveTidalTrackId(title, artist, targetDurationSec) {
+  const cleanQ = `${artist || ''} ${title || ''}`.trim();
+  if (!cleanQ) return null;
 
-function pickBestTidalJwt() {
-  const envToken = process.env.TIDAL_BEARER_TOKEN || '';
-  const envCheck = validateTidalJwt(envToken);
-  const hardCheck = validateTidalJwt(HARDCODED_TIDAL_JWT);
-
-  if (envCheck.valid && hardCheck.valid) {
-    return envCheck.expMs >= hardCheck.expMs ? `Bearer ${envCheck.token}` : `Bearer ${hardCheck.token}`;
-  }
-  if (envCheck.valid) return `Bearer ${envCheck.token}`;
-  if (hardCheck.valid) return `Bearer ${hardCheck.token}`;
-  return envToken || HARDCODED_TIDAL_JWT;
-}
-
-let runtimeTidalAuth = pickBestTidalJwt();
-let pendingTidalJwtPromise = null;
-let lastAutoSearchAt = null;
-let lastAutoSearchStatus = 'pending';
-
-async function getTidalSearchJwt(forceRefresh = false) {
-  if (!forceRefresh) {
-    const check = validateTidalJwt(runtimeTidalAuth);
-    if (check.valid) return `Bearer ${check.token}`;
-  }
-
-  if (!TIDAL_JWT_SOURCE_URL) {
-    const best = pickBestTidalJwt();
-    const check = validateTidalJwt(best);
-    if (check.valid) {
-      runtimeTidalAuth = `Bearer ${check.token}`;
-      return runtimeTidalAuth;
-    }
-    return null;
-  }
-
-  if (pendingTidalJwtPromise) return pendingTidalJwtPromise;
-
-  pendingTidalJwtPromise = (async () => {
-    try {
-      const res = await fetchWithTimeout(TIDAL_JWT_SOURCE_URL, {
-        headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': `${FRONTEND_URL}/` }
-      }, 10000);
-      if (!res.ok) return null;
-
-      const text = await res.text();
-      const match = text.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
-      if (match) {
-        const check = validateTidalJwt(match[0]);
-        if (check.valid) {
-          runtimeTidalAuth = `Bearer ${check.token}`;
-          console.log(`[TIDAL-JWT] Auto-refreshed. Valid until: ${new Date(check.expMs).toISOString()}`);
-          return runtimeTidalAuth;
+  // Method 1: Try free public search via Odesli / SongLink not needed -> use public Tidal-compatible endpoints if configured
+  // or fallback to api.deezer / itunes just to verify exact ISRC? Wait: hifi.odskyler.com/manifests accepts Tidal ID.
+  // First check if a public HIFI search endpoint exists on PROXY_HOST:
+  try {
+    const proxyToken = await getProxyToken(false);
+    if (proxyToken) {
+      const url = `${PROXY_HOST}/search?query=${encodeURIComponent(cleanQ)}`;
+      const res = await fetchWithTimeout(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0',
+          'Authorization': `Bearer ${proxyToken}`,
+          'Referer': `${FRONTEND_URL}/`
+        }
+      }, 8000);
+      if (res.ok) {
+        const data = await res.json();
+        const list = extractTrackList(data);
+        if (list.length > 0) {
+          const best = pickBestDurationMatch(list, targetDurationSec);
+          if (best?.id) {
+            console.log(`[RESOLVER] Matched "${cleanQ}" -> Tidal ID ${best.id} via proxy`);
+            return String(best.id);
+          }
         }
       }
-    } catch (err) {
-      console.error('[TIDAL-JWT] Auto-fetch error:', err?.message || err);
-    } finally {
-      pendingTidalJwtPromise = null;
     }
-    return null;
-  })();
+  } catch (_) {}
 
-  return pendingTidalJwtPromise;
-}
-
-async function autoSearchAndRefreshToken() {
-  lastAutoSearchAt = new Date().toISOString();
+  // Method 2: Use existing auto-refreshed Proxy Token against Tidal v1 search
   try {
-    if (TIDAL_JWT_SOURCE_URL) {
-      await getTidalSearchJwt(true);
-    }
-
-    const authHeader = await getTidalSearchJwt(false);
-    const tidalUrl = `${TIDAL_API}/search/tracks?query=${encodeURIComponent(AUTO_SEARCH_QUERY)}&limit=5&offset=0&countryCode=US`;
-
-    const res = await fetchWithTimeout(tidalUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0',
-        ...(authHeader ? { 'Authorization': authHeader } : {}),
-        'Referer': `${FRONTEND_URL}/`
-      }
-    }, 10000);
-
-    const respAuthHeader = res.headers.get('authorization') || res.headers.get('x-tidal-token') || '';
-    const bodyText = await res.text();
-    const jwtMatch = (respAuthHeader + ' ' + bodyText).match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
-
-    if (jwtMatch) {
-      const check = validateTidalJwt(jwtMatch[0]);
-      if (check.valid) {
-        runtimeTidalAuth = `Bearer ${check.token}`;
-        console.log(`[AUTO-SEARCH] Token extracted via "${AUTO_SEARCH_QUERY}". Valid until: ${new Date(check.expMs).toISOString()}`);
+    const proxyToken = await getProxyToken(false);
+    if (proxyToken) {
+      const tidalUrl = `${TIDAL_API}/search/tracks?query=${encodeURIComponent(cleanQ)}&limit=10&countryCode=US`;
+      const res = await fetchWithTimeout(tidalUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0',
+          'Authorization': `Bearer ${proxyToken}`,
+          'Referer': `${FRONTEND_URL}/`
+        }
+      }, 8000);
+      if (res.ok) {
+        const data = await res.json();
+        const list = extractTrackList(data);
+        if (list.length > 0) {
+          const best = pickBestDurationMatch(list, targetDurationSec);
+          if (best?.id) {
+            console.log(`[RESOLVER] Matched "${cleanQ}" -> Tidal ID ${best.id} via tidal API (proxy token)`);
+            return String(best.id);
+          }
+        }
       }
     }
+  } catch (_) {}
 
-    if (res.ok) {
-      lastAutoSearchStatus = 'ok';
-      console.log(`[AUTO-SEARCH] "${AUTO_SEARCH_QUERY}" search ok (HTTP ${res.status})`);
-    } else {
-      lastAutoSearchStatus = `http_${res.status}`;
-      console.warn(`[AUTO-SEARCH] "${AUTO_SEARCH_QUERY}" returned HTTP ${res.status}`);
-    }
-  } catch (err) {
-    lastAutoSearchStatus = `error: ${err?.message || err}`;
-    console.error('[AUTO-SEARCH] Error:', err?.message || err);
-  }
+  return null;
 }
+
+function pickBestDurationMatch(tracks, targetDurationSec) {
+  if (!tracks.length) return null;
+  if (!targetDurationSec || targetDurationSec <= 0) return tracks[0];
+
+  // Prioritize tracks whose duration is within ±5 seconds of the YouTube track
+  const closeMatch = tracks.find(
+    (t) => Math.abs(Number(t.duration || 0) - targetDurationSec) <= 5
+  );
+  return closeMatch || tracks[0];
+}
+
+// ---------------- PROXY TOKEN HELPER (AUTO-REFRESHING) ----------------
 
 let activeProxyToken = process.env.HIFI_BEARER_TOKEN || null;
 let proxyTokenExpiresAt = activeProxyToken ? Date.now() + 9 * 60 * 1000 : 0;
@@ -224,7 +229,7 @@ async function getProxyToken(forceRefresh = false) {
 
 const dashCache = new Map();
 const activeDownloads = new Map();
-const MAX_CACHE_BYTES = 150 * 1024 * 1024; // Increased to 150 MB to fit larger FLAC files
+const MAX_CACHE_BYTES = 150 * 1024 * 1024; // 150 MB
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 let currentCacheBytes = 0;
 
@@ -280,13 +285,6 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
 
 getProxyToken(true);
 setInterval(() => getProxyToken(false), 8 * 60 * 1000).unref();
-autoSearchAndRefreshToken();
-setInterval(() => autoSearchAndRefreshToken(), AUTO_SEARCH_INTERVAL_MS).unref();
-
-if (TIDAL_JWT_SOURCE_URL) {
-  getTidalSearchJwt(true);
-  setInterval(() => getTidalSearchJwt(false), 20 * 60 * 1000).unref();
-}
 
 function isFlacCodec(codec) {
   return String(codec || '').toLowerCase().includes('flac');
@@ -306,18 +304,12 @@ function calculateRealBitrateKbps(itemOrMeta, contentLengthBytes, durationSec) {
   return 0;
 }
 
-function buildCoverUrl(coverId) {
-  if (!coverId || typeof coverId !== 'string') return undefined;
-  return `https://resources.tidal.com/images/${coverId.replace(/-/g, '/')}/640x640.jpg`;
-}
-
 function parseMpdDurationSec(xml) {
   const match = xml.match(/mediaPresentationDuration="PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?"/i);
   if (!match) return 0;
   return Number(match[1] || 0) * 3600 + Number(match[2] || 0) * 60 + Number(match[3] || 0);
 }
 
-// FIXED: Scans ALL <Representation> blocks and prioritizes FLAC (highest bandwidth) over AAC
 function parseDashMpd(xml) {
   const cleanXml = xml.replace(/&amp;/g, '&');
   const mpdDurationSec = parseMpdDurationSec(cleanXml);
@@ -357,8 +349,7 @@ function parseDashMpd(xml) {
     if (totalSegments <= 0) continue;
 
     const repId = idMatch ? idMatch[1] : '';
-    const replaceVars = (url) =>
-      url.replace(/\$RepresentationID\$/g, repId);
+    const replaceVars = (url) => url.replace(/\$RepresentationID\$/g, repId);
 
     const segmentUrls = [replaceVars(initMatch[1])];
     for (let i = 0; i < totalSegments; i++) {
@@ -380,7 +371,6 @@ function parseDashMpd(xml) {
     });
   }
 
-  // Fallback for single-template MPDs without <Representation> wrappers
   if (candidates.length === 0) {
     const templateMatch = cleanXml.match(/<SegmentTemplate[^>]*>/i);
     if (!templateMatch) return null;
@@ -419,7 +409,6 @@ function parseDashMpd(xml) {
     };
   }
 
-  // Sort: FLAC strictly first, then highest bandwidth first
   candidates.sort((a, b) => {
     if (a.isFlac !== b.isFlac) return a.isFlac ? -1 : 1;
     return b.bandwidth - a.bandwidth;
@@ -445,7 +434,6 @@ function runFfmpeg(args) {
   });
 }
 
-// FIXED: Preserves true FLAC lossless audio in a .flac container without downgrading to AAC
 async function remuxToSeekableAudio(inputBuffer, codec) {
   const flac = isFlacCodec(codec);
   const tmpDir = os.tmpdir();
@@ -458,7 +446,6 @@ async function remuxToSeekableAudio(inputBuffer, codec) {
     await fs.promises.writeFile(inPath, inputBuffer);
 
     if (flac) {
-      // Try pure FLAC copy into seekable .flac container (0 quality loss)
       try {
         await runFfmpeg(['-y', '-i', inPath, '-vn', '-c:a', 'copy', outPath]);
         const outBuffer = await fs.promises.readFile(outPath);
@@ -475,7 +462,6 @@ async function remuxToSeekableAudio(inputBuffer, codec) {
       }
     }
 
-    // Fallback / non-FLAC: seekable M4A (+faststart)
     try {
       await runFfmpeg(['-y', '-i', inPath, '-vn', '-c:a', 'copy', '-movflags', '+faststart', outPath]);
     } catch (copyErr) {
@@ -559,41 +545,6 @@ function serveBufferWithRange(req, res, entry, trackId = 'track') {
   return res.end(buffer);
 }
 
-function extractStreamInfo(parsed) {
-  const direct = parsed?.OriginalTrackUrl || parsed?.url || parsed?.streamUrl || '';
-  if (direct && /^https?:\/\//i.test(direct)) {
-    return { type: 'direct', url: direct, codec: parsed?.codec || '' };
-  }
-  if (parsed?.manifest && typeof parsed.manifest === 'string') {
-    const rawManifest = parsed.manifest.trim();
-    if (/^https?:\/\//i.test(rawManifest)) {
-      return { type: 'direct', url: rawManifest, codec: parsed?.codec || '' };
-    }
-    try {
-      const decoded = Buffer.from(rawManifest, 'base64').toString('utf8').trim();
-      if (decoded.startsWith('{')) {
-        const json = JSON.parse(decoded);
-        const manifestUrl = Array.isArray(json?.urls) ? json.urls[0] : '';
-        if (manifestUrl && /^https?:\/\//i.test(manifestUrl)) {
-          return { type: 'direct', url: manifestUrl, codec: json?.codecs || parsed?.codec || '' };
-        }
-      }
-      if (decoded.includes('<MPD') || decoded.includes('<SegmentTemplate')) {
-        const dashInfo = parseDashMpd(decoded);
-        if (dashInfo) {
-          return {
-            type: 'dash',
-            segmentUrls: dashInfo.segmentUrls,
-            codec: dashInfo.codec || parsed?.codec || '',
-            mpdDurationSec: dashInfo.mpdDurationSec || 0
-          };
-        }
-      }
-    } catch (_) {}
-  }
-  return null;
-}
-
 function extractTrackList(data) {
   if (Array.isArray(data)) return data;
   if (Array.isArray(data?.items)) return data.items;
@@ -604,136 +555,93 @@ function extractTrackList(data) {
   return [];
 }
 
-function formatTrackItem(item) {
-  const durationSec = Number(item.duration || (item.durationMs ? item.durationMs / 1000 : 0));
-  const bitrateKbps = calculateRealBitrateKbps(item, Number(item.fileSize || 0), durationSec);
-  const artistsList =
-    Array.isArray(item.artists) && item.artists.length > 0
-      ? item.artists.map((a) => (typeof a === 'string' ? a : a?.name)).filter(Boolean)
-      : item.artist?.name
-        ? [item.artist.name]
-        : ['Unknown Artist'];
-
-  return {
-    id: String(item.id),
-    title: String(item.title || 'Unknown Title'),
-    artists: artistsList,
-    album: item.album?.title || undefined,
-    durationMs: Math.round(durationSec * 1000),
-    artworkUrl: buildCoverUrl(item.album?.cover),
-    audioQuality: item.audioQuality || undefined,
-    format: item.audioQuality === 'LOSSLESS' || item.audioQuality === 'HI_RES_LOSSLESS' ? 'FLAC' : 'M4A',
-    mimeType: item.audioQuality === 'LOSSLESS' || item.audioQuality === 'HI_RES_LOSSLESS' ? 'audio/flac' : 'audio/mp4',
-    bitrateKbps
-  };
-}
-
 // ---------------- ROUTES ----------------
 
 app.get('/', (req, res) => {
   cleanupExpiredCache();
-  const tidalJwtExp = parseJwtExpiryMs(runtimeTidalAuth);
   res.json({
     status: 'ok',
-    service: 'tidal-dash-bridge',
+    service: 'youtube-search-tidal-dash-bridge',
+    searchProvider: 'YouTube (yt-search, no token required)',
+    streamProvider: 'Tidal (hifi.odskyler.com/manifests)',
     outputFormat: 'FLAC (fallback M4A)',
-    autoSearchQuery: AUTO_SEARCH_QUERY,
-    autoSearchIntervalHours: 2,
-    lastAutoSearchAt,
-    lastAutoSearchStatus,
     proxyManifestTokenReady: Boolean(activeProxyToken),
     proxyManifestTokenValidUntil: proxyTokenExpiresAt ? new Date(proxyTokenExpiresAt).toISOString() : null,
-    tidalSearchJwtValidUntil: tidalJwtExp ? new Date(tidalJwtExp).toISOString() : null,
-    tidalJwtAutoFetchEnabled: Boolean(TIDAL_JWT_SOURCE_URL),
     cachedTracks: dashCache.size,
+    ytMetaCached: ytMetaCache.size,
     cacheUsedMB: Number((currentCacheBytes / (1024 * 1024)).toFixed(2)),
     cacheLimitMB: 150,
     cacheTTLMin: 5
   });
 });
 
-app.post('/admin/set-token', (req, res) => {
-  const secret = process.env.ADMIN_SECRET;
-  if (secret && req.headers['x-admin-secret'] !== secret) {
-    return res.status(403).json({ error: 'Invalid admin secret' });
-  }
-  const incoming = String(req.body?.token || req.body?.authorization || '').trim();
-  const check = validateTidalJwt(incoming);
-  if (!check.valid) {
-    return res.status(400).json({ error: `Invalid JWT token: ${check.reason}` });
-  }
-  runtimeTidalAuth = `Bearer ${check.token}`;
-  return res.json({ ok: true, validUntil: new Date(check.expMs).toISOString() });
-});
-
+// SEARCH: Powered by YouTube (no Tidal search token needed)
 app.get('/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
-  const countryCode = String(req.query.countryCode || 'US').trim() || 'US';
   const debug = req.query.debug === '1';
   if (!q) return res.json(debug ? { error: 'Query missing' } : []);
 
-  const authHeader = await getTidalSearchJwt(false);
-  if (!authHeader) {
-    const errObj = { error: 'Tidal search JWT expired/invalid' };
-    console.error('[SEARCH]', errObj);
-    return res.status(401).json(debug ? errObj : []);
-  }
-
-  const tidalUrl = `${TIDAL_API}/search/tracks?query=${encodeURIComponent(q)}&limit=25&offset=0&countryCode=${encodeURIComponent(countryCode)}`;
   try {
-    let response = await fetchWithTimeout(tidalUrl, {
-      headers: { 'User-Agent': 'Mozilla/5.0', 'Authorization': authHeader, 'Referer': `${FRONTEND_URL}/` }
-    }, 10000);
-
-    if (response.status === 401 && TIDAL_JWT_SOURCE_URL) {
-      const refreshed = await getTidalSearchJwt(true);
-      if (refreshed) {
-        response = await fetchWithTimeout(tidalUrl, {
-          headers: { 'User-Agent': 'Mozilla/5.0', 'Authorization': refreshed, 'Referer': `${FRONTEND_URL}/` }
-        }, 10000);
-      }
-    }
-
-    if (!response.ok) {
-      const errText = await response.text();
-      console.error(`[SEARCH] HTTP ${response.status}:`, errText.slice(0, 200));
-      return res.json(debug ? { query: q, status: response.status, error: errText.slice(0, 200) } : []);
-    }
-
-    const data = await response.json();
-    const list = extractTrackList(data).slice(0, 25).map(formatTrackItem);
-    return res.json(debug ? { source: 'tidal-jwt', count: list.length, sample: list[0] } : list);
+    const list = await searchYouTubeMetadata(q, 25);
+    return res.json(debug ? { source: 'youtube-metadata', count: list.length, sample: list[0] } : list);
   } catch (err) {
     console.error('[SEARCH] Exception:', err?.message || err);
     return res.json(debug ? { query: q, error: String(err?.message || err) } : []);
   }
 });
 
-// Stream Endpoint (Prioritizes LOSSLESS FLAC, falls back to M4A/AAC)
+// PLAY: Streams LOSSLESS FLAC from hifi.odskyler.com/manifests
 app.get('/play/:id', async (req, res) => {
-  const id = String(req.params.id || '').trim();
+  const rawId = String(req.params.id || '').trim();
   const targetUrl = String(req.query.url || '').trim();
-  const durationSecQuery = Number(req.query.durationSec || 0);
+  let durationSecQuery = Number(req.query.durationSec || 0);
+  const titleQuery = String(req.query.title || '').trim();
+  const artistQuery = String(req.query.artist || '').trim();
   const debugLog = [];
 
   try {
-    if (id && !targetUrl) {
-      const cached = getCachedDash(id);
-      if (cached) return serveBufferWithRange(req, res, cached, id);
+    // Check cache with original ID first
+    if (rawId && !targetUrl) {
+      const cached = getCachedDash(rawId);
+      if (cached) return serveBufferWithRange(req, res, cached, rawId);
     }
-    if (id && !targetUrl && activeDownloads.has(id)) {
-      return serveBufferWithRange(req, res, await activeDownloads.get(id), id);
+    if (rawId && !targetUrl && activeDownloads.has(rawId)) {
+      return serveBufferWithRange(req, res, await activeDownloads.get(rawId), rawId);
+    }
+
+    // Determine if rawId is a Tidal numeric ID or a YouTube ID
+    let tidalId = /^\d+$/.test(rawId) ? rawId : null;
+
+    if (!tidalId && !targetUrl) {
+      const cachedMeta = ytMetaCache.get(rawId);
+      const searchTitle = titleQuery || cachedMeta?.title || '';
+      const searchArtist = artistQuery || cachedMeta?.artists?.[0] || '';
+      if (!durationSecQuery && cachedMeta?.durationSec) {
+        durationSecQuery = cachedMeta.durationSec;
+      }
+
+      if (searchTitle || searchArtist) {
+        tidalId = await resolveTidalTrackId(searchTitle, searchArtist, durationSecQuery);
+      }
+
+      if (!tidalId) {
+        return res.status(404).json({
+          error: 'Could not map YouTube metadata to a Tidal Track ID',
+          rawId,
+          title: searchTitle,
+          artist: searchArtist
+        });
+      }
     }
 
     let streamInfo = targetUrl ? { type: 'direct', url: targetUrl, codec: '' } : null;
     let meta = {};
 
-    if (!streamInfo && id) {
-      // Step 1: hifi.odskyler.com/manifests (LOSSLESS -> HI_RES_LOSSLESS -> HI_RES)
+    if (!streamInfo && tidalId) {
       let proxyToken = await getProxyToken(false);
       for (const q of ['LOSSLESS', 'HI_RES_LOSSLESS', 'HI_RES']) {
         if (!proxyToken) break;
-        const proxyManifestUrl = `${PROXY_HOST}/manifests?id=${encodeURIComponent(id)}&quality=${q}`;
+        const proxyManifestUrl = `${PROXY_HOST}/manifests?id=${encodeURIComponent(tidalId)}&quality=${q}`;
         try {
           let mRes = await fetchWithTimeout(proxyManifestUrl, {
             headers: {
@@ -785,43 +693,14 @@ app.get('/play/:id', async (req, res) => {
           debugLog.push({ url: proxyManifestUrl, error: String(e?.message || e) });
         }
       }
-
-      // Step 2: Fallback -> api.tidal.com
-      if (!streamInfo) {
-        const authHeader = await getTidalSearchJwt(false);
-        for (const q of ['LOSSLESS', 'HI_RES_LOSSLESS', 'HIGH']) {
-          const candidateUrl = `${TIDAL_API}/tracks/${encodeURIComponent(id)}/playbackinfopostpaywall?audioquality=${q}&playbackmode=STREAM&assetpresentation=FULL`;
-          try {
-            const infoRes = await fetchWithTimeout(candidateUrl, {
-              headers: {
-                'User-Agent': 'Mozilla/5.0',
-                'Authorization': authHeader || runtimeTidalAuth,
-                'Referer': `${FRONTEND_URL}/`
-              }
-            }, 12000);
-
-            if (!infoRes.ok) {
-              const errBody = await infoRes.text().catch(() => '');
-              debugLog.push({ url: candidateUrl, status: infoRes.status, error: errBody.slice(0, 150) });
-              continue;
-            }
-
-            const parsed = await infoRes.json();
-            const extracted = extractStreamInfo(parsed);
-            if (extracted) {
-              meta = { ...parsed, audioQuality: q, codec: extracted.codec || parsed?.codec };
-              streamInfo = extracted;
-              break;
-            }
-          } catch (e) {
-            debugLog.push({ url: candidateUrl, error: String(e?.message || e) });
-          }
-        }
-      }
     }
 
     if (!streamInfo) {
-      return res.status(404).json({ error: 'High quality stream URL not available from upstream', id, debug: debugLog });
+      return res.status(404).json({
+        error: 'High quality stream URL not available from upstream',
+        id: tidalId || rawId,
+        debug: debugLog
+      });
     }
 
     const commonHeaders = {
@@ -845,15 +724,16 @@ app.get('/play/:id', async (req, res) => {
           audioQuality: meta?.audioQuality || '',
           bitrateKbps: calculateRealBitrateKbps(meta, contentLength, effectiveDuration)
         };
-        if (id) setCachedDash(id, cacheEntry);
+        if (rawId) setCachedDash(rawId, cacheEntry);
+        if (tidalId && tidalId !== rawId) setCachedDash(tidalId, cacheEntry);
         return cacheEntry;
       })();
 
-      activeDownloads.set(id, downloadPromise);
+      activeDownloads.set(rawId, downloadPromise);
       try {
-        return serveBufferWithRange(req, res, await downloadPromise, id);
+        return serveBufferWithRange(req, res, await downloadPromise, tidalId || rawId);
       } finally {
-        activeDownloads.delete(id);
+        activeDownloads.delete(rawId);
       }
     }
 
@@ -866,7 +746,7 @@ app.get('/play/:id', async (req, res) => {
     const flac = isFlacCodec(streamInfo.codec || meta.codec);
     const contentLength = Number(upstreamRes.headers.get('content-length') || 0);
     const realBitrateKbps = calculateRealBitrateKbps(meta, contentLength, durationSecQuery);
-    const safeId = String(id || 'track').replace(/[^a-zA-Z0-9_-]/g, '');
+    const safeId = String(tidalId || rawId || 'track').replace(/[^a-zA-Z0-9_-]/g, '');
 
     res.status(upstreamRes.status);
     res.set('Content-Type', flac ? 'audio/flac' : 'audio/mp4');
