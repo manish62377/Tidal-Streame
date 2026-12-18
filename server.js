@@ -30,7 +30,7 @@ const BLOCKED_KEYWORDS = [
   'acoustic', 'unplugged', 'mashup', 'nightcore', 'sped up', 'chipmunk'
 ];
 
-// YouTube Video ID -> Metadata Cache (taaki /play/:ytId par turant details mil jayein)
+// YouTube Video ID -> Metadata Cache
 const ytMetaCache = new Map();
 
 function cleanTitle(rawTitle) {
@@ -100,7 +100,7 @@ async function searchYouTubeMetadata(query, limit = 25) {
   }
 }
 
-// ---------------- TIDAL ID RESOLVER (SCRAPES SONG.LINK PAGE + ITUNES) ----------------
+// ---------------- TIDAL ID RESOLVER (SONG.LINK + ITUNES + MUSICBRAINZ) ----------------
 
 function extractTidalIdFromHtml(html) {
   if (!html) return null;
@@ -110,6 +110,57 @@ function extractTidalIdFromHtml(html) {
   const entityMatch = html.match(/TIDAL_SONG::(\d+)/i);
   if (entityMatch) return entityMatch[1];
 
+  return null;
+}
+
+async function resolveViaMusicBrainz(title, artist, targetDurationSec, debugLog = null) {
+  if (!title) return null;
+  const mbHeaders = {
+    'User-Agent': 'TidalDashBridge/1.0 (https://tidal-streame.onrender.com)',
+    'Accept': 'application/json'
+  };
+
+  try {
+    const queryParts = [`recording:"${title}"`];
+    if (artist && artist.toLowerCase() !== 'unknown artist') {
+      queryParts.push(`artist:"${artist}"`);
+    }
+    const mbSearchUrl = `https://musicbrainz.org/ws/2/recording/?query=${encodeURIComponent(queryParts.join(' AND '))}&fmt=json&limit=5`;
+    const res = await fetchWithTimeout(mbSearchUrl, { headers: mbHeaders }, 10000);
+    if (debugLog) debugLog.push({ step: 'musicbrainz_search', status: res.status });
+    if (!res.ok) return null;
+
+    const data = await res.json();
+    const recordings = data?.recordings || [];
+    if (recordings.length === 0) return null;
+
+    // Pick best duration match if available
+    let best = recordings[0];
+    if (targetDurationSec > 0) {
+      best = recordings.find(r => r.length && Math.abs((r.length / 1000) - targetDurationSec) <= 6) || recordings[0];
+    }
+
+    if (!best?.id) return null;
+
+    // Fetch URL relations for the recording to check for a direct Tidal link
+    const mbDetailUrl = `https://musicbrainz.org/ws/2/recording/${encodeURIComponent(best.id)}?inc=url-rels&fmt=json`;
+    const relRes = await fetchWithTimeout(mbDetailUrl, { headers: mbHeaders }, 10000);
+    if (debugLog) debugLog.push({ step: 'musicbrainz_rels', status: relRes.status, mbid: best.id });
+    if (!relRes.ok) return null;
+
+    const relData = await relRes.json();
+    const relations = relData?.relations || [];
+    for (const rel of relations) {
+      const resource = rel?.url?.resource || '';
+      const tidalId = extractTidalIdFromHtml(resource);
+      if (tidalId) {
+        console.log(`[RESOLVER] Matched MusicBrainz ${best.id} -> Tidal ID ${tidalId}`);
+        return tidalId;
+      }
+    }
+  } catch (err) {
+    if (debugLog) debugLog.push({ step: 'musicbrainz', error: err?.message || String(err) });
+  }
   return null;
 }
 
@@ -141,7 +192,7 @@ async function resolveTidalTrackId(title, artist, targetDurationSec, rawYtId = '
     }
   }
 
-  // Method 2: iTunes Search (200 OK) -> Song.link web page via Apple Music Track ID
+  // Method 2: iTunes Search -> Song.link web page via Apple Music Track ID
   if (cleanQ) {
     try {
       const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(cleanQ)}&entity=song&limit=5`;
@@ -178,6 +229,10 @@ async function resolveTidalTrackId(title, artist, targetDurationSec, rawYtId = '
       if (debugLog) debugLog.push({ step: 'itunes_songlink_page', error: err?.message || String(err) });
     }
   }
+
+  // Method 3: MusicBrainz Backup (free, no token)
+  const mbTidalId = await resolveViaMusicBrainz(title, artist, targetDurationSec, debugLog);
+  if (mbTidalId) return mbTidalId;
 
   return null;
 }
@@ -560,7 +615,7 @@ app.get('/', (req, res) => {
     status: 'ok',
     service: 'youtube-search-tidal-dash-bridge',
     searchProvider: 'YouTube (yt-search, no token required)',
-    idResolver: 'Song.link Web Page (YT) + iTunes -> Song.link Web Page (Apple)',
+    idResolver: 'Song.link Web Page (YT) + iTunes -> Song.link Web Page (Apple) + MusicBrainz Backup',
     streamProvider: 'Tidal (hifi.odskyler.com/manifests)',
     outputFormat: 'FLAC (fallback M4A)',
     proxyManifestTokenReady: Boolean(activeProxyToken),
@@ -598,7 +653,6 @@ app.get('/play/:id', async (req, res) => {
   const debugLog = [];
 
   try {
-    // Check cache with original ID first
     if (rawId && !targetUrl) {
       const cached = getCachedDash(rawId);
       if (cached) return serveBufferWithRange(req, res, cached, rawId);
@@ -607,7 +661,6 @@ app.get('/play/:id', async (req, res) => {
       return serveBufferWithRange(req, res, await activeDownloads.get(rawId), rawId);
     }
 
-    // Determine if rawId is a Tidal numeric ID or a YouTube ID
     let tidalId = /^\d+$/.test(rawId) ? rawId : null;
 
     if (!tidalId && !targetUrl) {
