@@ -101,11 +101,13 @@ async function searchYouTubeMetadata(query, limit = 25) {
   }
 }
 
-// ---------------- TIDAL ID RESOLVER (FREE, NO TOKEN NEEDED) ----------------
+// ---------------- TIDAL ID RESOLVER (WITH DEBUG INFO) ----------------
 
-async function resolveTidalTrackId(title, artist, targetDurationSec, rawYtId = '') {
-  // Method 1: Odesli / SongLink API (Direct YouTube Video ID -> Exact Tidal Track ID)
+async function resolveTidalTrackId(title, artist, targetDurationSec, rawYtId = '', debugLog = null) {
   const cleanYtId = String(rawYtId || '').replace(/^yt_/, '').trim();
+  const cleanQ = `${artist || ''} ${title || ''}`.trim();
+
+  // Method 1: Odesli / Song.link via YouTube URL
   if (cleanYtId && cleanYtId.length >= 6) {
     try {
       const ytUrl = `https://www.youtube.com/watch?v=${cleanYtId}`;
@@ -114,85 +116,128 @@ async function resolveTidalTrackId(title, artist, targetDurationSec, rawYtId = '
         headers: { 'User-Agent': 'Mozilla/5.0' }
       }, 10000);
 
+      const text = await res.text();
+      if (debugLog) debugLog.push({ step: 'songlink_yt', status: res.status, body: text.slice(0, 200) });
+
       if (res.ok) {
-        const data = await res.json();
+        const data = JSON.parse(text);
         const tidalEntity = data?.linksByPlatform?.tidal;
         if (tidalEntity?.entityUniqueId) {
-          // Format usually: "TIDAL_SONG::12345678"
           const match = String(tidalEntity.entityUniqueId).match(/(\d+)$/);
-          if (match) {
-            console.log(`[RESOLVER] Matched YouTube ${cleanYtId} -> Tidal ID ${match[1]} via Song.link`);
-            return match[1];
-          }
+          if (match) return match[1];
         }
         if (tidalEntity?.url) {
           const urlMatch = String(tidalEntity.url).match(/\/track\/(\d+)/);
-          if (urlMatch) {
-            console.log(`[RESOLVER] Matched YouTube ${cleanYtId} -> Tidal ID ${urlMatch[1]} via Song.link URL`);
-            return urlMatch[1];
+          if (urlMatch) return urlMatch[1];
+        }
+      }
+    } catch (err) {
+      if (debugLog) debugLog.push({ step: 'songlink_yt', error: err?.message || String(err) });
+    }
+  }
+
+  // Method 2: iTunes Search (Free, no token) -> Song.link via Apple Music URL -> Tidal ID
+  if (cleanQ) {
+    try {
+      const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(cleanQ)}&entity=song&limit=5`;
+      const iRes = await fetchWithTimeout(itunesUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 8000);
+      const iText = await iRes.text();
+      if (debugLog) debugLog.push({ step: 'itunes', status: iRes.status, body: iText.slice(0, 150) });
+
+      if (iRes.ok) {
+        const iData = JSON.parse(iText);
+        const tracks = iData?.results || [];
+        if (tracks.length > 0) {
+          let best = tracks[0];
+          if (targetDurationSec > 0) {
+            best = tracks.find(t => Math.abs((t.trackTimeMillis || 0) / 1000 - targetDurationSec) <= 5) || tracks[0];
+          }
+          if (best?.trackViewUrl) {
+            const odesliUrl = `https://api.song.link/v1-alpha.1/links?url=${encodeURIComponent(best.trackViewUrl)}`;
+            const sRes = await fetchWithTimeout(odesliUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 10000);
+            const sText = await sRes.text();
+            if (debugLog) debugLog.push({ step: 'songlink_apple', status: sRes.status, appleUrl: best.trackViewUrl, body: sText.slice(0, 200) });
+
+            if (sRes.ok) {
+              const sData = JSON.parse(sText);
+              const tidalEntity = sData?.linksByPlatform?.tidal;
+              if (tidalEntity?.entityUniqueId) {
+                const match = String(tidalEntity.entityUniqueId).match(/(\d+)$/);
+                if (match) return match[1];
+              }
+              if (tidalEntity?.url) {
+                const urlMatch = String(tidalEntity.url).match(/\/track\/(\d+)/);
+                if (urlMatch) return urlMatch[1];
+              }
+            }
           }
         }
       }
     } catch (err) {
-      console.warn('[RESOLVER] Song.link failed:', err?.message || err);
+      if (debugLog) debugLog.push({ step: 'itunes_songlink', error: err?.message || String(err) });
     }
   }
 
-  // Method 2: Fallback via PROXY_HOST /search
-  const cleanQ = `${artist || ''} ${title || ''}`.trim();
-  if (!cleanQ) return null;
+  // Method 3: Fallback via PROXY_HOST /search
+  if (cleanQ) {
+    try {
+      const proxyToken = await getProxyToken(false);
+      if (proxyToken) {
+        for (const p of [`/search?query=${encodeURIComponent(cleanQ)}`, `/search?q=${encodeURIComponent(cleanQ)}`]) {
+          const res = await fetchWithTimeout(`${PROXY_HOST}${p}`, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0',
+              'Authorization': `Bearer ${proxyToken}`,
+              'Referer': `${FRONTEND_URL}/`
+            }
+          }, 8000);
+          const body = await res.text();
+          if (debugLog) debugLog.push({ step: `proxy_${p.split('?')[1]}`, status: res.status, body: body.slice(0, 150) });
 
-  try {
-    const proxyToken = await getProxyToken(false);
-    if (proxyToken) {
-      for (const p of [`/search?query=${encodeURIComponent(cleanQ)}`, `/search?q=${encodeURIComponent(cleanQ)}`]) {
-        const res = await fetchWithTimeout(`${PROXY_HOST}${p}`, {
+          if (res.ok) {
+            const data = JSON.parse(body);
+            const list = extractTrackList(data);
+            if (list.length > 0) {
+              const best = pickBestDurationMatch(list, targetDurationSec);
+              if (best?.id) return String(best.id);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (debugLog) debugLog.push({ step: 'proxy_search', error: err?.message || String(err) });
+    }
+  }
+
+  // Method 4: Fallback via Tidal API v1 using Proxy Token
+  if (cleanQ) {
+    try {
+      const proxyToken = await getProxyToken(false);
+      if (proxyToken) {
+        const tidalUrl = `${TIDAL_API}/search/tracks?query=${encodeURIComponent(cleanQ)}&limit=10&countryCode=US`;
+        const res = await fetchWithTimeout(tidalUrl, {
           headers: {
             'User-Agent': 'Mozilla/5.0',
             'Authorization': `Bearer ${proxyToken}`,
             'Referer': `${FRONTEND_URL}/`
           }
         }, 8000);
+        const body = await res.text();
+        if (debugLog) debugLog.push({ step: 'tidal_v1_search', status: res.status, body: body.slice(0, 150) });
+
         if (res.ok) {
-          const data = await res.json();
+          const data = JSON.parse(body);
           const list = extractTrackList(data);
           if (list.length > 0) {
             const best = pickBestDurationMatch(list, targetDurationSec);
-            if (best?.id) {
-              console.log(`[RESOLVER] Matched "${cleanQ}" -> Tidal ID ${best.id} via proxy`);
-              return String(best.id);
-            }
+            if (best?.id) return String(best.id);
           }
         }
       }
+    } catch (err) {
+      if (debugLog) debugLog.push({ step: 'tidal_v1_search', error: err?.message || String(err) });
     }
-  } catch (_) {}
-
-  // Method 3: Fallback via Tidal API v1 using Proxy Token
-  try {
-    const proxyToken = await getProxyToken(false);
-    if (proxyToken) {
-      const tidalUrl = `${TIDAL_API}/search/tracks?query=${encodeURIComponent(cleanQ)}&limit=10&countryCode=US`;
-      const res = await fetchWithTimeout(tidalUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0',
-          'Authorization': `Bearer ${proxyToken}`,
-          'Referer': `${FRONTEND_URL}/`
-        }
-      }, 8000);
-      if (res.ok) {
-        const data = await res.json();
-        const list = extractTrackList(data);
-        if (list.length > 0) {
-          const best = pickBestDurationMatch(list, targetDurationSec);
-          if (best?.id) {
-            console.log(`[RESOLVER] Matched "${cleanQ}" -> Tidal ID ${best.id} via tidal API (proxy token)`);
-            return String(best.id);
-          }
-        }
-      }
-    }
-  } catch (_) {}
+  }
 
   return null;
 }
@@ -595,7 +640,7 @@ app.get('/', (req, res) => {
     status: 'ok',
     service: 'youtube-search-tidal-dash-bridge',
     searchProvider: 'YouTube (yt-search, no token required)',
-    idResolver: 'Song.link / Odesli + Proxy Fallback',
+    idResolver: 'Song.link (YT) + iTunes -> Song.link (Apple) + Proxy/Tidal Fallback',
     streamProvider: 'Tidal (hifi.odskyler.com/manifests)',
     outputFormat: 'FLAC (fallback M4A)',
     proxyManifestTokenReady: Boolean(activeProxyToken),
@@ -654,7 +699,7 @@ app.get('/play/:id', async (req, res) => {
       }
 
       if (searchTitle || searchArtist || rawId) {
-        tidalId = await resolveTidalTrackId(searchTitle, searchArtist, durationSecQuery, rawId);
+        tidalId = await resolveTidalTrackId(searchTitle, searchArtist, durationSecQuery, rawId, debugLog);
       }
 
       if (!tidalId) {
@@ -662,7 +707,8 @@ app.get('/play/:id', async (req, res) => {
           error: 'Could not map YouTube metadata to a Tidal Track ID',
           rawId,
           title: searchTitle,
-          artist: searchArtist
+          artist: searchArtist,
+          debug: debugLog
         });
       }
     }
