@@ -140,7 +140,7 @@ function setCachedTidalId(key, value) {
   currentTidalIdCacheBytes += bytes;
 }
 
-// 2. Failed ID Cache (Reduced to 2 minutes so temporary timeouts don't block valid tracks)
+// 2. Failed ID Cache (2 minutes so temporary timeouts don't block valid tracks)
 const failedIdCache = new Map();
 const FAILED_ID_TTL_MS = 2 * 60 * 1000;
 const MAX_FAILED_IDS = 3000;
@@ -188,6 +188,28 @@ function setCachedSearch(query, data) {
   searchCache.set(key, { data, expiresAt: Date.now() + SEARCH_CACHE_TTL_MS });
 }
 
+// 4. Manifest Cache (tidalId -> parsed DASH info, 4 min TTL)
+const manifestCache = new Map();
+const MANIFEST_CACHE_TTL_MS = 4 * 60 * 1000;
+const MAX_MANIFEST_CACHE_ENTRIES = 200;
+
+function getCachedManifest(tidalId) {
+  const entry = manifestCache.get(tidalId);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    manifestCache.delete(tidalId);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedManifest(tidalId, streamInfo, meta) {
+  if (manifestCache.size >= MAX_MANIFEST_CACHE_ENTRIES) {
+    manifestCache.delete(manifestCache.keys().next().value);
+  }
+  manifestCache.set(tidalId, { streamInfo, meta, expiresAt: Date.now() + MANIFEST_CACHE_TTL_MS });
+}
+
 setInterval(() => {
   const now = Date.now();
   for (const [k, exp] of failedIdCache.entries()) {
@@ -195,6 +217,9 @@ setInterval(() => {
   }
   for (const [k, entry] of searchCache.entries()) {
     if (now > entry.expiresAt) searchCache.delete(k);
+  }
+  for (const [k, entry] of manifestCache.entries()) {
+    if (now > entry.expiresAt) manifestCache.delete(k);
   }
 }, 2 * 60 * 1000).unref();
 
@@ -424,9 +449,10 @@ async function resolveTidalTrackId(title, artist, targetDurationSec, rawId = '',
   const groupController = new AbortController();
   const signal = groupController.signal;
   const tasks = [];
+  const isItunesId = cleanId.startsWith('it_');
 
   // Worker 0: Direct Song.link via iTunes ID (fastest)
-  if (cleanId.startsWith('it_')) {
+  if (isItunesId) {
     const itunesTrackId = cleanId.replace(/^it_/, '').trim();
     tasks.push((async () => {
       const sRes = await fetchWithTimeout(`https://song.link/i/${encodeURIComponent(itunesTrackId)}`, { headers: browserHeaders }, 4500, signal);
@@ -439,7 +465,7 @@ async function resolveTidalTrackId(title, artist, targetDurationSec, rawId = '',
 
   // Worker 1: Direct Song.link via YouTube ID
   const cleanYtId = cleanId.replace(/^yt_/, '').trim();
-  if (cleanYtId && !cleanId.startsWith('it_') && cleanYtId.length >= 6) {
+  if (cleanYtId && !isItunesId && cleanYtId.length >= 6) {
     tasks.push((async () => {
       const res = await fetchWithTimeout(`https://song.link/y/${encodeURIComponent(cleanYtId)}`, { headers: browserHeaders }, 4500, signal);
       const html = await res.text();
@@ -450,8 +476,9 @@ async function resolveTidalTrackId(title, artist, targetDurationSec, rawId = '',
   }
 
   // Worker 2: iTunes Search (filtered against covers) -> Song.link Apple ID
+  // Skipped for it_ IDs: Worker 0 already asks Song.link for the exact same track.
   const cleanQ = `${artist || ''} ${cleanT || ''}`.trim();
-  if (cleanQ) {
+  if (cleanQ && !isItunesId) {
     tasks.push((async () => {
       const iRes = await fetchWithTimeout(`https://itunes.apple.com/search?term=${encodeURIComponent(cleanQ)}&entity=song&limit=6`, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 3500, signal);
       if (!iRes.ok) throw new Error('iTunes search failed');
@@ -546,7 +573,7 @@ async function getProxyToken(forceRefresh = false) {
 // ---------------- AUDIO CACHE & UTILS ----------------
 
 const dashCache = new Map();
-const activeDownloads = new Map();
+const activeDownloads = new Map(); // key -> in-flight Promise (single-flight)
 const MAX_CACHE_BYTES = 150 * 1024 * 1024;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 let currentCacheBytes = 0;
@@ -755,19 +782,21 @@ async function remuxToSeekableAudio(inputBuffer, codec) {
   }
 }
 
-async function downloadAndCombineDashSegments(segmentUrls, headers, concurrency = 35) {
-  const results = new Array(segmentUrls.length);
-  for (let i = 0; i < segmentUrls.length; i += concurrency) {
-    const batch = segmentUrls.slice(i, i + concurrency);
-    await Promise.all(
-      batch.map(async (segUrl, idx) => {
-        const segRes = await fetchWithTimeout(segUrl, { headers }, 8000);
-        if (!segRes.ok) throw new Error(`Segment ${i + idx} failed (${segRes.status})`);
-        results[i + idx] = Buffer.from(await segRes.arrayBuffer());
-      })
-    );
-  }
-  return Buffer.concat(results);
+// Worker-pool download: no batch waiting on the slowest segment.
+async function downloadAndCombineDashSegments(urls, headers, concurrency = 16) {
+  const out = new Array(urls.length);
+  let next = 0;
+  const worker = async () => {
+    while (true) {
+      const i = next++;
+      if (i >= urls.length) return;
+      const r = await fetchWithTimeout(urls[i], { headers }, 15000);
+      if (!r.ok) throw new Error(`Segment ${i} failed (${r.status})`);
+      out[i] = Buffer.from(await r.arrayBuffer());
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, urls.length) }, worker));
+  return Buffer.concat(out);
 }
 
 function serveBufferWithRange(req, res, entry, trackId = 'track') {
@@ -810,6 +839,145 @@ function serveBufferWithRange(req, res, entry, trackId = 'track') {
   return res.end(buffer);
 }
 
+// ---------------- SINGLE-FLIGHT TRACK BUILDER ----------------
+
+function httpError(status, publicMessage, extra = {}) {
+  const err = new Error(publicMessage);
+  err.status = status;
+  err.publicMessage = publicMessage;
+  err.extra = extra;
+  return err;
+}
+
+// Does the whole pipeline: resolve ID -> manifest -> segments -> remux.
+async function buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debugLog) {
+  const t0 = performance.now();
+  const mark = (step) => console.log(`[${rawId}] ${step}: ${Math.round(performance.now() - t0)}ms`);
+
+  let durationSec = Number(durationSecQuery || 0);
+  let tidalId = /^\d+$/.test(rawId) ? rawId : null;
+  let searchTitle = titleQuery;
+  let searchArtist = artistQuery;
+
+  // 1. ID resolution
+  if (!tidalId) {
+    const cachedMeta = ytMetaCache.get(rawId);
+    searchTitle = titleQuery || cachedMeta?.title || '';
+    searchArtist = artistQuery || cachedMeta?.artists?.[0] || '';
+    if (!durationSec && cachedMeta?.durationSec) durationSec = cachedMeta.durationSec;
+
+    if (searchTitle || searchArtist || rawId) {
+      tidalId = await resolveTidalTrackId(searchTitle, searchArtist, durationSec, rawId, debugLog);
+    }
+    if (!tidalId) {
+      throw httpError(404, 'Track not found on Tidal', {
+        rawId, title: searchTitle, artist: searchArtist
+      });
+    }
+  }
+  mark('id resolved');
+
+  // 2. Manifest + MPD (cached for a few minutes)
+  let streamInfo = null;
+  let meta = {};
+
+  const cachedManifest = getCachedManifest(tidalId);
+  if (cachedManifest) {
+    streamInfo = cachedManifest.streamInfo;
+    meta = cachedManifest.meta;
+  } else {
+    let proxyToken = await getProxyToken(false);
+    for (const q of ['LOSSLESS', 'HI_RES_LOSSLESS', 'HI_RES']) {
+      if (!proxyToken) break;
+      const proxyManifestUrl = `${PROXY_HOST}/manifests?id=${encodeURIComponent(tidalId)}&quality=${q}`;
+      const authHeaders = () => ({
+        'User-Agent': 'Mozilla/5.0',
+        'Authorization': `Bearer ${proxyToken}`,
+        'Referer': `${FRONTEND_URL}/`
+      });
+      try {
+        let mRes = await fetchWithTimeout(proxyManifestUrl, { headers: authHeaders() }, 6000);
+
+        if (mRes.status === 401) {
+          proxyToken = await getProxyToken(true);
+          if (proxyToken) {
+            mRes = await fetchWithTimeout(proxyManifestUrl, { headers: authHeaders() }, 6000);
+          }
+        }
+
+        if (!mRes.ok) continue;
+
+        const manifestJson = await mRes.json();
+        const mpdUri = manifestJson?.data?.attributes?.uri;
+        const formats = manifestJson?.data?.attributes?.formats;
+        if (mpdUri && /^https?:\/\//i.test(mpdUri)) {
+          const mpdRes = await fetchWithTimeout(mpdUri, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 6000);
+          if (!mpdRes.ok) continue;
+          const dashInfo = parseDashMpd(await mpdRes.text());
+          if (dashInfo && dashInfo.segmentUrls.length > 0) {
+            meta = {
+              audioQuality: q,
+              codec: dashInfo.codec || (Array.isArray(formats) ? formats[0] : '')
+            };
+            streamInfo = dashInfo;
+            break;
+          }
+        }
+      } catch (e) {
+        debugLog.push({ url: proxyManifestUrl, error: String(e?.message || e) });
+      }
+    }
+    if (streamInfo) setCachedManifest(tidalId, streamInfo, meta);
+  }
+  mark('manifest ready');
+
+  if (!streamInfo || !Array.isArray(streamInfo.segmentUrls) || streamInfo.segmentUrls.length === 0) {
+    throw httpError(404, 'Stream unavailable', {
+      error: 'High quality stream URL not available from upstream',
+      id: tidalId || rawId
+    });
+  }
+
+  // 3. Download segments
+  const commonHeaders = {
+    'User-Agent': 'Mozilla/5.0',
+    'Referer': `${FRONTEND_URL}/`,
+    'Connection': 'keep-alive'
+  };
+  const rawCombinedBuffer = await downloadAndCombineDashSegments(streamInfo.segmentUrls, commonHeaders, 16);
+  mark(`segments downloaded (${(rawCombinedBuffer.length / 1048576).toFixed(1)} MB)`);
+
+  // 4. Remux
+  const remuxed = await remuxToSeekableAudio(rawCombinedBuffer, streamInfo.codec || meta.codec);
+  mark('remux done');
+
+  const contentLength = remuxed.buffer.length;
+  const effectiveDuration = durationSec > 0 ? durationSec : (streamInfo.mpdDurationSec || 0);
+  const cacheEntry = {
+    buffer: remuxed.buffer,
+    contentLength,
+    mimeType: remuxed.mimeType,
+    format: remuxed.format,
+    ext: remuxed.ext,
+    audioQuality: meta?.audioQuality || '',
+    bitrateKbps: calculateRealBitrateKbps(meta, contentLength, effectiveDuration)
+  };
+  if (rawId) setCachedDash(rawId, cacheEntry);
+  if (tidalId && tidalId !== rawId) setCachedDash(tidalId, cacheEntry);
+  return cacheEntry;
+}
+
+// Single-flight: cache hit -> instant; already running -> share it; else start it.
+// The promise is registered synchronously (before any await), so probe + play never duplicate work.
+function getTrack(key, build) {
+  const hit = getCachedDash(key);
+  if (hit) return Promise.resolve(hit);
+  if (activeDownloads.has(key)) return activeDownloads.get(key);
+  const p = build().finally(() => activeDownloads.delete(key));
+  activeDownloads.set(key, p);
+  return p;
+}
+
 // ---------------- ROUTES ----------------
 
 // BitChord reads either / or /manifest.json
@@ -817,29 +985,9 @@ app.get('/manifest.json', (req, res) => {
   res.json(BITCHORD_MANIFEST);
 });
 
-app.get('/', (req, res) => {
-  if (req.query.status === '1') {
-    cleanupExpiredCache();
-    return res.json({
-      status: 'ok',
-      service: 'itunes-youtube-tidal-dash-bridge',
-      coverFilter: 'strict (title + artist + album)',
-      failedIdTtlMinutes: 2,
-      proxyManifestTokenReady: Boolean(activeProxyToken),
-      audioCachedTracks: dashCache.size,
-      audioCacheUsedMB: Number((currentCacheBytes / (1024 * 1024)).toFixed(2)),
-      tidalIdCachedCount: tidalIdCache.size,
-      tidalIdCacheUsedMB: Number((currentTidalIdCacheBytes / (1024 * 1024)).toFixed(4)),
-      failedIdCachedCount: failedIdCache.size,
-      searchCachedQueries: searchCache.size
-    });
-  }
-  return res.json(BITCHORD_MANIFEST);
-});
-
-app.get('/status', (req, res) => {
+function statusPayload() {
   cleanupExpiredCache();
-  res.json({
+  return {
     status: 'ok',
     service: 'itunes-youtube-tidal-dash-bridge',
     coverFilter: 'strict (title + artist + album)',
@@ -847,12 +995,21 @@ app.get('/status', (req, res) => {
     proxyManifestTokenReady: Boolean(activeProxyToken),
     audioCachedTracks: dashCache.size,
     audioCacheUsedMB: Number((currentCacheBytes / (1024 * 1024)).toFixed(2)),
+    activeBuilds: activeDownloads.size,
+    manifestCachedCount: manifestCache.size,
     tidalIdCachedCount: tidalIdCache.size,
     tidalIdCacheUsedMB: Number((currentTidalIdCacheBytes / (1024 * 1024)).toFixed(4)),
     failedIdCachedCount: failedIdCache.size,
     searchCachedQueries: searchCache.size
-  });
+  };
+}
+
+app.get('/', (req, res) => {
+  if (req.query.status === '1') return res.json(statusPayload());
+  return res.json(BITCHORD_MANIFEST);
 });
+
+app.get('/status', (req, res) => res.json(statusPayload()));
 
 app.get('/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
@@ -881,12 +1038,20 @@ app.get('/search', async (req, res) => {
 });
 
 // BitChord stream endpoint wrapper -> points straight to /play/:id
+// Also WARMS UP the track in the background so /play finds it ready (or in progress).
+const MAX_CONCURRENT_WARMUPS = 3; // protects Render RAM
+
 app.get(['/stream/:id', '/stream'], (req, res) => {
   const rawId = String(req.params.id || req.query.id || '').trim();
   const quality = String(req.query.quality || 'lossless').trim();
   if (!rawId) {
     return res.status(400).json({ error: 'Missing track id' });
   }
+
+  if (!getCachedDash(rawId) && !activeDownloads.has(rawId) && activeDownloads.size < MAX_CONCURRENT_WARMUPS) {
+    getTrack(rawId, () => buildTrack(rawId, 0, '', '', [])).catch(() => {});
+  }
+
   const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
   const host = req.headers['x-forwarded-host'] || req.get('host');
   const streamUrl = `${protocol}://${host}/play/${encodeURIComponent(rawId)}`;
@@ -901,169 +1066,65 @@ app.get(['/stream/:id', '/stream'], (req, res) => {
 app.get('/play/:id', async (req, res) => {
   const rawId = String(req.params.id || '').trim();
   const targetUrl = String(req.query.url || '').trim();
-  let durationSecQuery = Number(req.query.durationSec || 0);
+  const durationSecQuery = Number(req.query.durationSec || 0);
   const titleQuery = String(req.query.title || '').trim();
   const artistQuery = String(req.query.artist || '').trim();
   const showDebug = req.query.debug === '1';
   const debugLog = [];
+
+  console.log(`[${rawId}] /play range=${req.headers.range || 'none'}`);
 
   if (targetUrl && !isAllowedStreamUrl(targetUrl)) {
     return res.status(400).json({ error: 'Invalid or disallowed stream URL' });
   }
 
   try {
-    if (rawId && !targetUrl) {
-      const cached = getCachedDash(rawId);
-      if (cached) return serveBufferWithRange(req, res, cached, rawId);
-    }
-    if (rawId && !targetUrl && activeDownloads.has(rawId)) {
-      return serveBufferWithRange(req, res, await activeDownloads.get(rawId), rawId);
-    }
+    // ---- Direct URL passthrough (only when ?url= is given) ----
+    if (targetUrl) {
+      const headers = {
+        'User-Agent': 'Mozilla/5.0',
+        'Referer': `${FRONTEND_URL}/`,
+        'Connection': 'keep-alive'
+      };
+      if (req.headers.range) headers.Range = req.headers.range;
 
-    let tidalId = /^\d+$/.test(rawId) ? rawId : null;
-
-    if (!tidalId && !targetUrl) {
-      const cachedMeta = ytMetaCache.get(rawId);
-      const searchTitle = titleQuery || cachedMeta?.title || '';
-      const searchArtist = artistQuery || cachedMeta?.artists?.[0] || '';
-      if (!durationSecQuery && cachedMeta?.durationSec) {
-        durationSecQuery = cachedMeta.durationSec;
+      const upstreamRes = await fetchWithTimeout(targetUrl, { headers }, 20000);
+      if (!upstreamRes.ok && upstreamRes.status !== 206) {
+        return res.status(upstreamRes.status).send('Upstream stream error');
       }
 
-      if (searchTitle || searchArtist || rawId) {
-        tidalId = await resolveTidalTrackId(searchTitle, searchArtist, durationSecQuery, rawId, debugLog);
-      }
+      const contentLength = Number(upstreamRes.headers.get('content-length') || 0);
+      const safeId = String(rawId || 'track').replace(/[^a-zA-Z0-9_-]/g, '');
 
-      if (!tidalId) {
-        return res.status(404).json(
-          showDebug
-            ? { error: 'Could not map metadata to a Tidal Track ID', rawId, title: searchTitle, artist: searchArtist, debug: debugLog }
-            : { error: 'Track not found on Tidal' }
-        );
+      res.status(upstreamRes.status);
+      res.set('Content-Type', upstreamRes.headers.get('content-type') || 'audio/mp4');
+      res.set('Content-Disposition', `inline; filename="${safeId}.m4a"`);
+      res.set('Connection', 'keep-alive');
+      res.set('Accept-Ranges', 'bytes');
+      if (contentLength > 0) res.set('Content-Length', String(contentLength));
+      if (upstreamRes.headers.get('content-range')) {
+        res.set('Content-Range', upstreamRes.headers.get('content-range'));
       }
+      return Readable.fromWeb(upstreamRes.body).pipe(res);
     }
 
-    let streamInfo = targetUrl ? { type: 'direct', url: targetUrl, codec: '' } : null;
-    let meta = {};
+    // ---- Normal path: single-flight pipeline ----
+    if (!rawId) return res.status(400).json({ error: 'Missing track id' });
 
-    if (!streamInfo && tidalId) {
-      let proxyToken = await getProxyToken(false);
-      for (const q of ['LOSSLESS', 'HI_RES_LOSSLESS', 'HI_RES']) {
-        if (!proxyToken) break;
-        const proxyManifestUrl = `${PROXY_HOST}/manifests?id=${encodeURIComponent(tidalId)}&quality=${q}`;
-        try {
-          let mRes = await fetchWithTimeout(proxyManifestUrl, {
-            headers: {
-              'User-Agent': 'Mozilla/5.0',
-              'Authorization': `Bearer ${proxyToken}`,
-              'Referer': `${FRONTEND_URL}/`
-            }
-          }, 6000);
-
-          if (mRes.status === 401) {
-            proxyToken = await getProxyToken(true);
-            if (proxyToken) {
-              mRes = await fetchWithTimeout(proxyManifestUrl, {
-                headers: {
-                  'User-Agent': 'Mozilla/5.0',
-                  'Authorization': `Bearer ${proxyToken}`,
-                  'Referer': `${FRONTEND_URL}/`
-                }
-              }, 6000);
-            }
-          }
-
-          if (!mRes.ok) continue;
-
-          const manifestJson = await mRes.json();
-          const mpdUri = manifestJson?.data?.attributes?.uri;
-          const formats = manifestJson?.data?.attributes?.formats;
-          if (mpdUri && /^https?:\/\//i.test(mpdUri)) {
-            const mpdRes = await fetchWithTimeout(mpdUri, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 6000);
-            if (!mpdRes.ok) continue;
-            const dashInfo = parseDashMpd(await mpdRes.text());
-            if (dashInfo && dashInfo.segmentUrls.length > 0) {
-              meta = {
-                audioQuality: q,
-                codec: dashInfo.codec || (Array.isArray(formats) ? formats[0] : '')
-              };
-              streamInfo = dashInfo;
-              break;
-            }
-          }
-        } catch (e) {
-          debugLog.push({ url: proxyManifestUrl, error: String(e?.message || e) });
-        }
-      }
-    }
-
-    if (!streamInfo) {
-      return res.status(404).json(
+    const entry = await getTrack(rawId, () =>
+      buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debugLog)
+    );
+    return serveBufferWithRange(req, res, entry, rawId);
+  } catch (err) {
+    if (err?.status) {
+      return res.status(err.status).json(
         showDebug
-          ? { error: 'High quality stream URL not available from upstream', id: tidalId || rawId, debug: debugLog }
-          : { error: 'Stream unavailable' }
+          ? { error: err.publicMessage, ...(err.extra || {}), debug: debugLog }
+          : { error: err.publicMessage }
       );
     }
-
-    const commonHeaders = {
-      'User-Agent': 'Mozilla/5.0',
-      'Referer': `${FRONTEND_URL}/`,
-      'Connection': 'keep-alive'
-    };
-
-    if (streamInfo.type === 'dash' && Array.isArray(streamInfo.segmentUrls) && streamInfo.segmentUrls.length > 0) {
-      const downloadPromise = (async () => {
-        const rawCombinedBuffer = await downloadAndCombineDashSegments(streamInfo.segmentUrls, commonHeaders, 35);
-        const remuxed = await remuxToSeekableAudio(rawCombinedBuffer, streamInfo.codec || meta.codec);
-        const contentLength = remuxed.buffer.length;
-        const effectiveDuration = durationSecQuery > 0 ? durationSecQuery : (streamInfo.mpdDurationSec || 0);
-        const cacheEntry = {
-          buffer: remuxed.buffer,
-          contentLength,
-          mimeType: remuxed.mimeType,
-          format: remuxed.format,
-          ext: remuxed.ext,
-          audioQuality: meta?.audioQuality || '',
-          bitrateKbps: calculateRealBitrateKbps(meta, contentLength, effectiveDuration)
-        };
-        if (rawId) setCachedDash(rawId, cacheEntry);
-        if (tidalId && tidalId !== rawId) setCachedDash(tidalId, cacheEntry);
-        return cacheEntry;
-      })();
-
-      activeDownloads.set(rawId, downloadPromise);
-      try {
-        return serveBufferWithRange(req, res, await downloadPromise, tidalId || rawId);
-      } finally {
-        activeDownloads.delete(rawId);
-      }
-    }
-
-    if (req.headers.range) commonHeaders.Range = req.headers.range;
-    const upstreamRes = await fetchWithTimeout(streamInfo.url, { headers: commonHeaders }, 20000);
-    if (!upstreamRes.ok && upstreamRes.status !== 206) {
-      return res.status(upstreamRes.status).send('Upstream stream error');
-    }
-
-    const flac = isFlacCodec(streamInfo.codec || meta.codec);
-    const contentLength = Number(upstreamRes.headers.get('content-length') || 0);
-    const realBitrateKbps = calculateRealBitrateKbps(meta, contentLength, durationSecQuery);
-    const safeId = String(tidalId || rawId || 'track').replace(/[^a-zA-Z0-9_-]/g, '');
-
-    res.status(upstreamRes.status);
-    res.set('Content-Type', flac ? 'audio/flac' : 'audio/mp4');
-    res.set('Content-Disposition', `inline; filename="${safeId}.${flac ? 'flac' : 'm4a'}"`);
-    res.set('Connection', 'keep-alive');
-    res.set('X-Audio-Format', flac ? 'FLAC' : 'M4A');
-    if (meta?.audioQuality) res.set('X-Audio-Quality', String(meta.audioQuality));
-    if (realBitrateKbps > 0) res.set('X-Audio-Bitrate-Kbps', String(realBitrateKbps));
-    res.set('Accept-Ranges', 'bytes');
-    if (contentLength > 0) res.set('Content-Length', String(contentLength));
-    if (upstreamRes.headers.get('content-range')) res.set('Content-Range', upstreamRes.headers.get('content-range'));
-    Readable.fromWeb(upstreamRes.body).pipe(res);
-  } catch (err) {
     console.error('[PLAY] Error:', err?.message || err);
-    res.status(500).send('Proxy stream error');
+    return res.status(500).send('Proxy stream error');
   }
 });
 
