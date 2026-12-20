@@ -100,6 +100,81 @@ setInterval(() => {
   }
 }, 60 * 1000).unref();
 
+// ---------------- DIAGNOSTICS (event log, counters, RAM) ----------------
+
+const BOOT_AT = Date.now();
+const RAM_LIMIT_MB = Number(process.env.RAM_LIMIT_MB || 512); // Render free = 512 MB
+const eventRing = [];
+function evt(msg) {
+  eventRing.push(`${new Date().toISOString().slice(11, 19)}Z ${msg}`);
+  if (eventRing.length > 300) eventRing.shift();
+  console.log(msg);
+}
+const stats = {
+  playHit: 0, playWarmHit: 0, playJoin: 0, playMiss: 0,
+  buildOk: 0, buildFail: 0, buildTimeout: 0,
+  warmStarted: 0, warmSkippedRam: 0,
+  idMemHit: 0, idRemoteHit: 0, idMiss: 0
+};
+const buildState = new Map(); // id -> { t0, stage, origin }
+
+function memSnapshot() {
+  const m = process.memoryUsage();
+  const mb = (n) => Number((n / 1048576).toFixed(1));
+  return {
+    rssMB: mb(m.rss),
+    heapUsedMB: mb(m.heapUsed),
+    arrayBuffersMB: mb(m.arrayBuffers),
+    limitMB: RAM_LIMIT_MB
+  };
+}
+
+// One line per minute in the Render logs: RAM + cache + builds.
+setInterval(() => {
+  const m = memSnapshot();
+  console.log(
+    `[MEM] rss=${m.rssMB}MB heap=${m.heapUsedMB}MB buffers=${m.arrayBuffersMB}MB ` +
+    `cache=${(currentCacheBytes / 1048576).toFixed(1)}MB tracks=${dashCache.size} ` +
+    `builds=${activeDownloads.size} warmQ=${warmQueue.length}`
+  );
+}, 60 * 1000).unref();
+
+// Optional PERSISTENT store for the title-ID -> Tidal-ID mapping (Upstash Redis, free tier).
+// Set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN in Render -> Environment to turn it on.
+const UPSTASH_URL = String(process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
+const UPSTASH_TOKEN = String(process.env.UPSTASH_REDIS_REST_TOKEN || '');
+const PERSIST_ENABLED = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
+let persistFails = 0;
+let persistDownUntil = 0;
+
+async function persistCmd(cmd, timeoutMs) {
+  const r = await fetchWithTimeout(UPSTASH_URL, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${UPSTASH_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(cmd)
+  }, timeoutMs);
+  if (!r.ok) throw new Error(`persist HTTP ${r.status}`);
+  const j = await r.json();
+  return j && j.result !== undefined ? j.result : null;
+}
+
+async function persistGetId(key) {
+  if (!PERSIST_ENABLED || Date.now() < persistDownUntil) return null;
+  try {
+    const v = await persistCmd(['GET', `tid:${key}`], 1200);
+    persistFails = 0;
+    return v;
+  } catch (_) {
+    if (++persistFails >= 3) { persistDownUntil = Date.now() + 60 * 1000; persistFails = 0; }
+    return null;
+  }
+}
+
+function persistSetId(key, val) {
+  if (!PERSIST_ENABLED || Date.now() < persistDownUntil) return;
+  persistCmd(['SET', `tid:${key}`, String(val), 'EX', 60 * 60 * 24 * 90], 3000).catch(() => {});
+}
+
 // ---------------- CACHES ----------------
 
 // 1. Tidal ID Cache (20 MB LRU limit)
@@ -230,6 +305,13 @@ const STRICT_BLOCK_REGEX = /\b(cover|covers|tribute|karaoke|made famous by|in th
 const LABEL_CHANNELS = /(t-series|sony music|zee music|yrf|yash raj|tips|saregama|speed records|universal music|warner music|vevo|topic|lyrics|music india|official|karaoke|tribute)/i;
 
 const ytMetaCache = new Map();
+setInterval(() => {
+  if (ytMetaCache.size <= 3000) return;
+  for (const k of ytMetaCache.keys()) {
+    if (ytMetaCache.size <= 2000) break;
+    ytMetaCache.delete(k);
+  }
+}, 5 * 60 * 1000).unref();
 
 function cleanTitle(rawTitle) {
   return String(rawTitle || '')
@@ -434,7 +516,15 @@ async function resolveTidalTrackId(title, artist, targetDurationSec, rawId = '',
   const cleanT = cleanTitle(title);
 
   const cached = getCachedTidalId(cleanId);
-  if (cached) return cached;
+  if (cached) { stats.idMemHit++; return cached; }
+
+  const remote = await persistGetId(cleanId);
+  if (remote && /^\d+$/.test(String(remote))) {
+    stats.idRemoteHit++;
+    setCachedTidalId(cleanId, String(remote));
+    return String(remote);
+  }
+  stats.idMiss++;
 
   if (isFailedIdCached(cleanId)) {
     if (debugLog) debugLog.push({ step: 'failed_id_cache', hit: true });
@@ -517,7 +607,10 @@ async function resolveTidalTrackId(title, artist, targetDurationSec, rawId = '',
   try {
     const winningTidalId = await Promise.any(tasks);
     groupController.abort();
-    if (cleanId && winningTidalId) setCachedTidalId(cleanId, winningTidalId);
+    if (cleanId && winningTidalId) {
+      setCachedTidalId(cleanId, winningTidalId);
+      persistSetId(cleanId, winningTidalId);
+    }
     return winningTidalId;
   } catch (_) {
     groupController.abort();
@@ -741,9 +834,12 @@ function runFfmpeg(args) {
   return new Promise((resolve, reject) => {
     const proc = spawn(FFMPEG_PATH, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
+    // Watchdog: a hung ffmpeg must never block a track (and a build slot) forever.
+    const killer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch (_) {} }, 40 * 1000);
     proc.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
-    proc.on('error', (err) => reject(err));
+    proc.on('error', (err) => { clearTimeout(killer); reject(err); });
     proc.on('close', (code) => {
+      clearTimeout(killer);
       if (code === 0) resolve();
       else reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(-250)}`));
     });
@@ -887,31 +983,38 @@ function httpError(status, publicMessage, extra = {}) {
   return err;
 }
 
-const MANIFEST_HEDGE_MS = 3000;
+const MANIFEST_TIMEOUT_MS = 9000;  // the upstream proxy often needs ~5 s per call; 6 s aborted good requests
+const QUALITY_GRACE_MS = Number(process.env.QUALITY_GRACE_MS || 2500);
+const QUALITY_ORDER = ['LOSSLESS', 'HI_RES_LOSSLESS', 'HI_RES']; // preference: smaller file first
 
-// Hedged request: if the first attempt has not answered after delayMs, launch a second identical one in parallel.
-// First non-null result wins. If the first attempt finishes (even with null) before delayMs, no hedge is sent.
-function hedged(fn, delayMs) {
-  return new Promise((resolve) => {
-    let settled = false;
-    let active = 0;
-    let timer = null;
-    const done = (v) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(v);
-    };
-    const launch = () => {
-      active++;
-      Promise.resolve().then(fn).then(
-        (v) => { active--; if (v) done(v); else if (active === 0) done(null); },
-        () => { active--; if (active === 0) done(null); }
-      );
-    };
-    launch();
-    timer = setTimeout(() => { if (!settled) launch(); }, delayMs);
-  });
+// Recent outcomes per quality tier (last 8, ignored after 10 min). A tier that failed 3x in a row is asked last.
+const qualityHealth = { LOSSLESS: [], HI_RES_LOSSLESS: [], HI_RES: [] };
+function noteQuality(q, ok) {
+  const a = qualityHealth[q];
+  a.push({ ok, at: Date.now() });
+  if (a.length > 8) a.shift();
+}
+function recentQuality(q) {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  return qualityHealth[q].filter((x) => x.at >= cutoff);
+}
+function qualityLooksBroken(q) {
+  const r = recentQuality(q).slice(-3);
+  return r.length >= 3 && r.every((x) => !x.ok);
+}
+
+// Short negative cache: when every tier just failed for a track, do not hammer the upstream again for 20 s.
+const manifestFailCache = new Map();
+const MANIFEST_FAIL_TTL_MS = 20 * 1000;
+function isManifestFailed(id) {
+  const exp = manifestFailCache.get(id);
+  if (!exp) return false;
+  if (Date.now() > exp) { manifestFailCache.delete(id); return false; }
+  return true;
+}
+function markManifestFailed(id) {
+  if (manifestFailCache.size > 500) manifestFailCache.delete(manifestFailCache.keys().next().value);
+  manifestFailCache.set(id, Date.now() + MANIFEST_FAIL_TTL_MS);
 }
 
 // Fetches + parses the DASH manifest for ONE quality tier. Returns { streamInfo, meta } or null.
@@ -926,14 +1029,17 @@ async function fetchManifestForQuality(q, tidalId, rawId, debugLog) {
   });
   try {
     const tM = performance.now();
-    let mRes = await fetchWithTimeout(url, { headers: authHeaders() }, 6000);
-    console.log(`[${rawId}]   manifests ${q}: HTTP ${mRes.status} in ${Math.round(performance.now() - tM)}ms`);
+    let mRes = await fetchWithTimeout(url, { headers: authHeaders() }, MANIFEST_TIMEOUT_MS);
+    evt(`[${rawId}]   manifests ${q}: HTTP ${mRes.status} in ${Math.round(performance.now() - tM)}ms`);
 
     if (mRes.status === 401) {
       proxyToken = await getProxyToken(true);
-      if (proxyToken) mRes = await fetchWithTimeout(url, { headers: authHeaders() }, 6000);
+      if (proxyToken) mRes = await fetchWithTimeout(url, { headers: authHeaders() }, MANIFEST_TIMEOUT_MS);
     }
-    if (!mRes.ok) return null;
+    if (!mRes.ok) {
+      if (mRes.status >= 500) noteQuality(q, false); // upstream trouble; a 4xx just means this tier does not exist
+      return null;
+    }
 
     const manifestJson = await mRes.json();
     const mpdUri = manifestJson?.data?.attributes?.uri;
@@ -941,12 +1047,14 @@ async function fetchManifestForQuality(q, tidalId, rawId, debugLog) {
     if (!(mpdUri && /^https?:\/\//i.test(mpdUri))) return null;
 
     const tMpd = performance.now();
-    const mpdRes = await fetchWithTimeout(mpdUri, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 6000);
-    console.log(`[${rawId}]   mpd ${q}: HTTP ${mpdRes.status} in ${Math.round(performance.now() - tMpd)}ms`);
+    const mpdRes = await fetchWithTimeout(mpdUri, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 8000);
+    evt(`[${rawId}]   mpd ${q}: HTTP ${mpdRes.status} in ${Math.round(performance.now() - tMpd)}ms`);
     if (!mpdRes.ok) return null;
 
     const dashInfo = parseDashMpd(await mpdRes.text());
     if (dashInfo && dashInfo.segmentUrls.length > 0) {
+      noteQuality(q, true);
+      evt(`[${rawId}]   ${q} OK (${dashInfo.segmentUrls.length} segments)`);
       return {
         streamInfo: dashInfo,
         meta: {
@@ -956,16 +1064,71 @@ async function fetchManifestForQuality(q, tidalId, rawId, debugLog) {
       };
     }
   } catch (e) {
-    console.log(`[${rawId}]   manifest ${q} ERROR: ${String(e?.message || e)}`);
+    noteQuality(q, false);
+    evt(`[${rawId}]   manifest ${q} ERROR: ${String(e?.message || e)}`);
     debugLog.push({ url, error: String(e?.message || e) });
   }
   return null;
 }
 
+// Asks the given quality tiers IN PARALLEL (different tiers, never the same one twice). The list order is the preference.
+// A less-preferred success is taken at once if every better tier already failed; otherwise we wait at most
+// QUALITY_GRACE_MS for the better one.
+function raceQualities(qs, tidalId, rawId, debugLog) {
+  return new Promise((resolve) => {
+    const results = {};
+    let finished = false;
+    let graceTimer = null;
+    const finish = (v) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(graceTimer);
+      resolve(v);
+    };
+    const best = () => {
+      for (const q of qs) if (results[q]) return results[q];
+      return null;
+    };
+    const evaluate = () => {
+      if (finished) return;
+      for (const q of qs) {
+        if (!(q in results)) { // a better tier is still pending
+          if (best() && !graceTimer) graceTimer = setTimeout(() => finish(best()), QUALITY_GRACE_MS);
+          return;
+        }
+        if (results[q]) return finish(results[q]); // best remaining tier succeeded
+      }
+      finish(null); // everything failed
+    };
+    qs.forEach((q) => {
+      fetchManifestForQuality(q, tidalId, rawId, debugLog)
+        .catch(() => null)
+        .then((r) => { results[q] = r || null; evaluate(); });
+    });
+  });
+}
+
+async function fetchManifestSmart(tidalId, rawId, debugLog) {
+  const healthy = QUALITY_ORDER.filter((q) => !qualityLooksBroken(q));
+  const broken = QUALITY_ORDER.filter((q) => qualityLooksBroken(q));
+  const order = [...healthy, ...broken];
+  // Ask the two best tiers together only while LOSSLESS is healthy; otherwise one tier at a time.
+  const firstSize = order[0] === 'LOSSLESS' && order.length > 1 ? 2 : 1;
+  let r = await raceQualities(order.slice(0, firstSize), tidalId, rawId, debugLog);
+  for (let i = firstSize; !r && i < order.length; i++) {
+    r = await raceQualities([order[i]], tidalId, rawId, debugLog);
+  }
+  return r;
+}
+
 // Does the whole pipeline: resolve ID -> manifest -> segments -> remux.
-async function buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debugLog) {
+async function buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debugLog, origin = 'play') {
   const t0 = performance.now();
-  const mark = (step) => console.log(`[${rawId}] ${step}: ${Math.round(performance.now() - t0)}ms`);
+  const mark = (step) => {
+    const st = buildState.get(rawId);
+    if (st) st.stage = step;
+    evt(`[${rawId}] ${step}: ${Math.round(performance.now() - t0)}ms`);
+  };
 
   let durationSec = Number(durationSecQuery || 0);
   let tidalId = /^\d+$/.test(rawId) ? rawId : null;
@@ -999,15 +1162,17 @@ async function buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debu
     streamInfo = cachedManifest.streamInfo;
     meta = cachedManifest.meta;
   } else {
-    for (const q of ['LOSSLESS', 'HI_RES_LOSSLESS', 'HI_RES']) {
-      const r = await hedged(() => fetchManifestForQuality(q, tidalId, rawId, debugLog), MANIFEST_HEDGE_MS);
-      if (r) {
-        streamInfo = r.streamInfo;
-        meta = r.meta;
-        break;
-      }
+    if (isManifestFailed(tidalId)) {
+      throw httpError(404, 'Stream unavailable', { error: 'Upstream failed a moment ago, retry shortly', id: tidalId });
     }
-    if (streamInfo) setCachedManifest(tidalId, streamInfo, meta);
+    const found = await fetchManifestSmart(tidalId, rawId, debugLog);
+    if (found) {
+      streamInfo = found.streamInfo;
+      meta = found.meta;
+      setCachedManifest(tidalId, streamInfo, meta);
+    } else {
+      markManifestFailed(tidalId);
+    }
   }
   mark('manifest ready');
 
@@ -1046,6 +1211,7 @@ async function buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debu
     mimeType: remuxed.mimeType,
     format: remuxed.format,
     ext: remuxed.ext,
+    origin,
     audioQuality: meta?.audioQuality || '',
     bitrateKbps: calculateRealBitrateKbps(meta, contentLength, effectiveDuration)
   };
@@ -1056,11 +1222,42 @@ async function buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debu
 
 // Single-flight: cache hit -> instant; already running -> share it; else start it.
 // The promise is registered synchronously (before any await), so probe + play never duplicate work.
-function getTrack(key, build) {
+// A hard deadline frees the slot if a build hangs, so one stuck track can never block the server.
+const BUILD_DEADLINE_MS = Number(process.env.BUILD_DEADLINE_MS || 60000);
+
+function getTrack(key, build, origin = 'play') {
   const hit = getCachedDash(key);
   if (hit) return Promise.resolve(hit);
   if (activeDownloads.has(key)) return activeDownloads.get(key);
-  const p = build().finally(() => activeDownloads.delete(key));
+
+  buildState.set(key, { t0: Date.now(), stage: 'starting', origin });
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(httpError(504, 'Build timed out', { id: key })), BUILD_DEADLINE_MS);
+  });
+  const work = build();
+  work.catch(() => {}); // a late failure after the deadline must not crash the process
+
+  const p = Promise.race([work, deadline])
+    .then(
+      (v) => { stats.buildOk++; return v; },
+      (e) => {
+        if (e && e.status === 504) {
+          stats.buildTimeout++;
+          evt(`[${key}] BUILD TIMEOUT after ${BUILD_DEADLINE_MS / 1000}s (stuck at: ${buildState.get(key)?.stage})`);
+        } else {
+          stats.buildFail++;
+          evt(`[${key}] build failed: ${e?.message || e}`);
+        }
+        throw e;
+      }
+    )
+    .finally(() => {
+      clearTimeout(timer);
+      activeDownloads.delete(key);
+      buildState.delete(key);
+      setImmediate(pumpWarmQueue);
+    });
   activeDownloads.set(key, p);
   return p;
 }
@@ -1100,6 +1297,131 @@ app.get('/', (req, res) => {
 
 app.get('/status', (req, res) => res.json(statusPayload()));
 
+function debugData() {
+  cleanupExpiredCache();
+  const now = Date.now();
+  const tracks = [];
+  for (const [id, e] of dashCache.entries()) {
+    tracks.push({
+      id,
+      mb: Number((e.contentLength / 1048576).toFixed(1)),
+      format: e.format || '-',
+      quality: e.audioQuality || '-',
+      origin: e.origin || '-',
+      ttlSec: Math.max(0, Math.round((e.expiresAt - now) / 1000))
+    });
+  }
+  const building = [...buildState.entries()].map(([id, st]) => ({
+    id, origin: st.origin, stage: st.stage, sec: Math.round((now - st.t0) / 1000)
+  }));
+  return {
+    uptimeSec: Math.round(process.uptime()),
+    bootAt: new Date(BOOT_AT).toISOString(),
+    mem: memSnapshot(),
+    cache: {
+      tracks,
+      usedMB: Number((currentCacheBytes / 1048576).toFixed(1)),
+      maxMB: Number((MAX_CACHE_BYTES / 1048576).toFixed(0)),
+      ttlMinutes: CACHE_TTL_MS / 60000
+    },
+    building,
+    manifestHealth: QUALITY_ORDER.map((q) => ({
+      q,
+      ok: recentQuality(q).filter((x) => x.ok).length,
+      fail: recentQuality(q).filter((x) => !x.ok).length,
+      state: qualityLooksBroken(q) ? 'खराब (सबसे आखिर में पूछा जाएगा)' : 'ठीक'
+    })),
+    warm: { running: warmRunning, queued: [...warmQueue] },
+    stats,
+    idCache: {
+      entries: tidalIdCache.size,
+      usedMB: Number((currentTidalIdCacheBytes / 1048576).toFixed(3)),
+      persistent: PERSIST_ENABLED
+    },
+    events: eventRing.slice(-120).reverse()
+  };
+}
+
+function esc(v) {
+  return String(v === undefined || v === null ? '' : v).replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+}
+
+function renderDebugHtml(d) {
+  const pct = Math.min(100, Math.round((d.mem.rssMB / d.mem.limitMB) * 100));
+  const color = pct >= 80 ? '#e5484d' : pct >= 60 ? '#f5a524' : '#3dd68c';
+  const table = (rows, cols, heads) => (
+    '<table><tr>' + heads.map((h) => `<th>${esc(h)}</th>`).join('') + '</tr>' +
+    (rows.length
+      ? rows.map((r) => '<tr>' + cols.map((c) => `<td>${esc(r[c])}</td>`).join('') + '</tr>').join('')
+      : `<tr><td colspan="${cols.length}">—</td></tr>`) +
+    '</table>'
+  );
+  const st = d.stats;
+  const plays = st.playHit + st.playJoin + st.playMiss;
+  const upMin = Math.floor(d.uptimeSec / 60);
+  return `<!doctype html><html lang="hi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tidal bridge debug</title>
+<style>
+body{font:14px system-ui,sans-serif;margin:12px;background:#111;color:#eee}
+h2{font-size:15px;margin:18px 0 6px;color:#9ecbff}
+table{border-collapse:collapse;width:100%;font-size:12px}
+th,td{border:1px solid #333;padding:4px 6px;text-align:left;word-break:break-all}
+th{background:#1c1c1c}
+.bar{height:14px;background:#2a2a2a;border-radius:7px;overflow:hidden}
+.bar>div{height:100%}
+pre{white-space:pre-wrap;word-break:break-all;font-size:11px;background:#1a1a1a;padding:8px;border-radius:6px}
+.note{color:#aaa;font-size:12px}
+</style></head><body>
+<h1 style="font-size:17px">Tidal bridge — लाइव स्थिति</h1>
+<div class="note">हर 5 सेकंड में अपने-आप ताज़ा होता है</div>
+
+<h2>RAM</h2>
+<div class="bar"><div style="width:${pct}%;background:${color}"></div></div>
+<div>${d.mem.rssMB} MB / ${d.mem.limitMB} MB (${pct}%) · heap ${d.mem.heapUsedMB} MB · buffers ${d.mem.arrayBuffersMB} MB</div>
+<div class="note">80% के ऊपर जाने पर नई तैयारी (warm-up) अपने-आप रुक जाती है। ffmpeg की RAM इसमें नहीं गिनी गई।</div>
+
+<h2>सर्वर कब चालू हुआ</h2>
+<div>${upMin} मिनट पहले (${esc(d.bootAt)}). अगर यह संख्या छोटी है तो सर्वर अभी-अभी restart हुआ है।</div>
+
+<h2>कैश में तैयार गाने (अस्थायी)</h2>
+<div>${d.cache.usedMB} MB / ${d.cache.maxMB} MB · हर गाना आखिरी इस्तेमाल के ${d.cache.ttlMinutes} मिनट बाद अपने-आप हट जाता है, restart/deploy पर सब मिट जाता है</div>
+${table(d.cache.tracks, ['id', 'mb', 'format', 'quality', 'origin', 'ttlSec'], ['ID', 'MB', 'फ़ॉर्मेट', 'क्वालिटी', 'कैसे बना', 'बचे सेकंड'])}
+<div class="note">एक गाना दो ID से दिख सकता है (title-ID और Tidal-ID), पर RAM में एक ही बार रहता है।</div>
+
+<h2>अभी बन रहे</h2>
+${table(d.building, ['id', 'origin', 'stage', 'sec'], ['ID', 'कौन', 'स्टेज', 'सेकंड'])}
+<div>warm चल रहे: ${d.warm.running} · कतार में: ${esc(d.warm.queued.join(', ') || '—')}</div>
+
+<h2>काम कर रहा है या नहीं</h2>
+<div>/play: कुल ${plays} · तैयार मिला ${st.playHit} (इनमें पहले से warm किए: ${st.playWarmHit}) · चलते build में जुड़े ${st.playJoin} · नया बनाना पड़ा ${st.playMiss}</div>
+<div>build: सफल ${st.buildOk} · फेल ${st.buildFail} · अटके (timeout) ${st.buildTimeout}</div>
+<div>warm शुरू ${st.warmStarted} · RAM ज़्यादा होने से रुके ${st.warmSkippedRam}</div>
+<div>ID सेव: मेमोरी में मिला ${st.idMemHit} · स्थायी स्टोर से मिला ${st.idRemoteHit} · नहीं मिला ${st.idMiss}</div>
+<div>ID कैश: ${d.idCache.entries} एंट्री (${d.idCache.usedMB} MB) · स्थायी सेव: <b>${d.idCache.persistent ? 'चालू' : 'बंद (restart पर मिट जाएगा)'}</b></div>
+
+<h2>Manifest (upstream) की सेहत — पिछले 10 मिनट</h2>
+${table(d.manifestHealth, ['q', 'ok', 'fail', 'state'], ['क्वालिटी', 'सफल', 'फेल', 'हालत'])}
+<div class="note">फेल = upstream का 5xx या timeout। लगातार 3 फेल पर वह क्वालिटी सबसे आखिर में आज़माई जाती है।</div>
+
+<h2>ताज़ा घटनाएँ (ऊपर सबसे नई)</h2>
+<pre>${esc(d.events.join('\n'))}</pre>
+<script>setTimeout(function(){location.reload()},5000)</script>
+</body></html>`;
+}
+
+app.get('/debug', (req, res) => {
+  if (process.env.DEBUG_KEY && req.query.key !== process.env.DEBUG_KEY) {
+    return res.status(403).send('forbidden');
+  }
+  const d = debugData();
+  if (req.query.json === '1') return res.json(d);
+  res.set('Content-Type', 'text/html; charset=utf-8');
+  return res.send(renderDebugHtml(d));
+});
+
 app.get('/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
   const debug = req.query.debug === '1';
@@ -1128,18 +1450,29 @@ app.get('/search', async (req, res) => {
 
 // BitChord stream endpoint wrapper -> points straight to /play/:id
 // Also WARMS UP the track in the background so /play finds it ready (or in progress).
-// Warm-up queue: prepares the top search results in the background, max 2 at a time (protects Render RAM).
+// Warm-up queue: prepares likely-next tracks in the background.
+// Max 2 at a time, and none start while a real user-requested build is running (tiny CPU on Render free).
 const WARM_CONCURRENCY = 2;
-const WARM_QUEUE_MAX = 5;
+const WARM_QUEUE_MAX = 6;
+const WARM_RAM_FRACTION = 0.8;
 let warmRunning = 0;
 const warmQueue = [];
 
 function pumpWarmQueue() {
   while (warmRunning < WARM_CONCURRENCY && warmQueue.length > 0) {
+    if (activeDownloads.size - warmRunning > 0) return; // a real build is running: do not compete with it
+    if (process.memoryUsage().rss > RAM_LIMIT_MB * 1048576 * WARM_RAM_FRACTION) {
+      stats.warmSkippedRam++;
+      evt(`[WARM] skipped, RAM high (${memSnapshot().rssMB}MB)`);
+      warmQueue.length = 0;
+      return;
+    }
     const id = warmQueue.shift();
     if (getCachedDash(id) || activeDownloads.has(id)) continue;
     warmRunning++;
-    getTrack(id, () => buildTrack(id, 0, '', '', []))
+    stats.warmStarted++;
+    evt(`[WARM] start ${id}`);
+    getTrack(id, () => buildTrack(id, 0, '', '', [], 'warm'), 'warm')
       .catch(() => {})
       .finally(() => {
         warmRunning--;
@@ -1148,10 +1481,11 @@ function pumpWarmQueue() {
   }
 }
 
-function enqueueWarm(id) {
+function enqueueWarm(id, src = 'search') {
   if (!id || getCachedDash(id) || activeDownloads.has(id) || warmQueue.includes(id)) return;
   if (warmQueue.length >= WARM_QUEUE_MAX) return;
   warmQueue.push(id);
+  evt(`[WARM] queued ${id} (${src})`);
   pumpWarmQueue();
 }
 
@@ -1164,7 +1498,7 @@ app.get(['/stream/:id', '/stream'], (req, res) => {
 
   // fresh=1 marks the first result of a NEW search: drop still-queued warm-ups of the old search.
   if (req.query.fresh === '1') warmQueue.length = 0;
-  enqueueWarm(rawId);
+  enqueueWarm(rawId, String(req.query.src || 'search'));
 
   const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
   const host = req.headers['x-forwarded-host'] || req.get('host');
@@ -1186,7 +1520,6 @@ app.get('/play/:id', async (req, res) => {
   const showDebug = req.query.debug === '1';
   const debugLog = [];
 
-  console.log(`[${rawId}] /play range=${req.headers.range || 'none'}`);
 
   if (targetUrl && !isAllowedStreamUrl(targetUrl)) {
     return res.status(400).json({ error: 'Invalid or disallowed stream URL' });
@@ -1225,8 +1558,25 @@ app.get('/play/:id', async (req, res) => {
     // ---- Normal path: single-flight pipeline ----
     if (!rawId) return res.status(400).json({ error: 'Missing track id' });
 
-    // A real play request has priority: drop warm-ups that have not started yet.
-    if (!getCachedDash(rawId) && !activeDownloads.has(rawId)) warmQueue.length = 0;
+    const range = req.headers.range || 'none';
+    const isStart = range === 'none' || /^bytes=0-/.test(range);
+    const hit = getCachedDash(rawId);
+    let kind;
+    if (hit) {
+      kind = hit.origin === 'warm' ? 'HIT(pre-warmed)' : 'HIT';
+      if (isStart) {
+        stats.playHit++;
+        if (hit.origin === 'warm' && !hit.warmCounted) { hit.warmCounted = true; stats.playWarmHit++; }
+      }
+    } else if (activeDownloads.has(rawId)) {
+      kind = 'JOIN(waiting for running build)';
+      if (isStart) stats.playJoin++;
+    } else {
+      kind = 'MISS(building now)';
+      if (isStart) stats.playMiss++;
+      warmQueue.length = 0; // a real request has priority: drop warm-ups that have not started yet
+    }
+    if (isStart) evt(`[${rawId}] /play ${kind} range=${range}`);
 
     const entry = await getTrack(rawId, () =>
       buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debugLog)
@@ -1245,4 +1595,9 @@ app.get('/play/:id', async (req, res) => {
   }
 });
 
-app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+const server = app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+// Render's load balancer keeps idle connections longer than Node's 5 s default, which causes sporadic connection resets.
+if (server) {
+  server.keepAliveTimeout = 65 * 1000;
+  server.headersTimeout = 66 * 1000;
+}
