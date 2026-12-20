@@ -575,7 +575,7 @@ async function getProxyToken(forceRefresh = false) {
 const dashCache = new Map();
 const activeDownloads = new Map(); // key -> in-flight Promise (single-flight)
 const MAX_CACHE_BYTES = 150 * 1024 * 1024;
-const CACHE_TTL_MS = 5 * 60 * 1000;
+const CACHE_TTL_MS = 10 * 60 * 1000;
 let currentCacheBytes = 0;
 
 function cleanupExpiredCache() {
@@ -597,6 +597,10 @@ function getCachedDash(id) {
     dashCache.delete(id);
     return null;
   }
+  // Sliding TTL + LRU touch: a track that is being played/seeked must never be evicted by warm-ups.
+  entry.expiresAt = Date.now() + CACHE_TTL_MS;
+  dashCache.delete(id);
+  dashCache.set(id, entry);
   return entry;
 }
 
@@ -644,7 +648,9 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 10000, externalSi
 }
 
 getProxyToken(true);
-setInterval(() => getProxyToken(false), 8 * 60 * 1000).unref();
+// Force-refresh every 7 min. The token is treated as valid for ~8.5 min, so the old 8-min
+// non-forced tick left it stale for minutes at a time and a user request had to refresh it.
+setInterval(() => getProxyToken(true), 7 * 60 * 1000).unref();
 
 function isFlacCodec(codec) {
   return String(codec || '').toLowerCase().includes('flac');
@@ -744,59 +750,91 @@ function runFfmpeg(args) {
   });
 }
 
-async function remuxToSeekableAudio(inputBuffer, codec) {
+async function remuxFileToSeekableAudio(inPath, codec, stamp) {
   const flac = isFlacCodec(codec);
-  const tmpDir = os.tmpdir();
-  const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const inPath = path.join(tmpDir, `tidal_in_${stamp}.mp4`);
   const outExt = flac ? 'flac' : 'm4a';
-  const outPath = path.join(tmpDir, `tidal_out_${stamp}.${outExt}`);
+  const outPath = path.join(os.tmpdir(), `tidal_out_${stamp}.${outExt}`);
+  const base = ['-nostdin', '-loglevel', 'error', '-y', '-i', inPath, '-vn', '-c:a', 'copy'];
 
   try {
-    await fs.promises.writeFile(inPath, inputBuffer);
     if (flac) {
-      await runFfmpeg(['-y', '-i', inPath, '-vn', '-c:a', 'copy', outPath]);
+      await runFfmpeg([...base, outPath]);
       const outBuffer = await fs.promises.readFile(outPath);
       if (outBuffer.length > 0) {
         return { buffer: outBuffer, format: 'FLAC', mimeType: 'audio/flac', ext: 'flac' };
       }
     }
-    await runFfmpeg(['-y', '-i', inPath, '-vn', '-c:a', 'copy', '-movflags', '+faststart', outPath]);
+    await runFfmpeg([...base, '-movflags', '+faststart', outPath]);
     const outBuffer = await fs.promises.readFile(outPath);
-    return {
-      buffer: outBuffer.length > 0 ? outBuffer : inputBuffer,
-      format: 'M4A',
-      mimeType: 'audio/mp4',
-      ext: 'm4a'
-    };
+    if (outBuffer.length > 0) {
+      return { buffer: outBuffer, format: 'M4A', mimeType: 'audio/mp4', ext: 'm4a' };
+    }
+    throw new Error('empty ffmpeg output');
   } catch (_) {
+    const raw = await fs.promises.readFile(inPath);
     return {
-      buffer: inputBuffer,
+      buffer: raw,
       format: flac ? 'FLAC' : 'M4A',
       mimeType: flac ? 'audio/flac' : 'audio/mp4',
       ext: flac ? 'flac' : 'm4a'
     };
   } finally {
-    fs.promises.unlink(inPath).catch(() => {});
     fs.promises.unlink(outPath).catch(() => {});
   }
 }
 
-// Worker-pool download: no batch waiting on the slowest segment.
-async function downloadAndCombineDashSegments(urls, headers, concurrency = 16) {
-  const out = new Array(urls.length);
+// Downloads segments in parallel and writes them to disk IN ORDER as they arrive.
+// RAM stays small (no giant array + Buffer.concat copy) and disk writing overlaps with downloading.
+async function downloadSegmentsToFile(urls, headers, concurrency, filePath) {
+  const fh = await fs.promises.open(filePath, 'w');
+  const ready = new Map();
   let next = 0;
+  let nextWrite = 0;
+  let totalBytes = 0;
+  let failed = false;
+  let writeChain = Promise.resolve();
+
+  const flush = () => {
+    writeChain = writeChain.then(async () => {
+      while (ready.has(nextWrite)) {
+        const buf = ready.get(nextWrite);
+        ready.delete(nextWrite);
+        await fh.write(buf);
+        totalBytes += buf.length;
+        nextWrite++;
+      }
+    });
+    writeChain.catch(() => {});
+  };
+
   const worker = async () => {
-    while (true) {
+    while (!failed) {
       const i = next++;
       if (i >= urls.length) return;
-      const r = await fetchWithTimeout(urls[i], { headers }, 15000);
-      if (!r.ok) throw new Error(`Segment ${i} failed (${r.status})`);
-      out[i] = Buffer.from(await r.arrayBuffer());
+      try {
+        const r = await fetchWithTimeout(urls[i], { headers }, 15000);
+        if (!r.ok) throw new Error(`Segment ${i} failed (${r.status})`);
+        ready.set(i, Buffer.from(await r.arrayBuffer()));
+        flush();
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(concurrency, urls.length) }, worker));
-  return Buffer.concat(out);
+
+  try {
+    const results = await Promise.allSettled(
+      Array.from({ length: Math.min(concurrency, urls.length) }, worker)
+    );
+    await writeChain;
+    const bad = results.find((r) => r.status === 'rejected');
+    if (bad) throw bad.reason;
+    if (nextWrite !== urls.length) throw new Error(`Incomplete download (${nextWrite}/${urls.length})`);
+    return totalBytes;
+  } finally {
+    await fh.close().catch(() => {});
+  }
 }
 
 function serveBufferWithRange(req, res, entry, trackId = 'track') {
@@ -849,6 +887,81 @@ function httpError(status, publicMessage, extra = {}) {
   return err;
 }
 
+const MANIFEST_HEDGE_MS = 3000;
+
+// Hedged request: if the first attempt has not answered after delayMs, launch a second identical one in parallel.
+// First non-null result wins. If the first attempt finishes (even with null) before delayMs, no hedge is sent.
+function hedged(fn, delayMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let active = 0;
+    let timer = null;
+    const done = (v) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(v);
+    };
+    const launch = () => {
+      active++;
+      Promise.resolve().then(fn).then(
+        (v) => { active--; if (v) done(v); else if (active === 0) done(null); },
+        () => { active--; if (active === 0) done(null); }
+      );
+    };
+    launch();
+    timer = setTimeout(() => { if (!settled) launch(); }, delayMs);
+  });
+}
+
+// Fetches + parses the DASH manifest for ONE quality tier. Returns { streamInfo, meta } or null.
+async function fetchManifestForQuality(q, tidalId, rawId, debugLog) {
+  let proxyToken = await getProxyToken(false);
+  if (!proxyToken) return null;
+  const url = `${PROXY_HOST}/manifests?id=${encodeURIComponent(tidalId)}&quality=${q}`;
+  const authHeaders = () => ({
+    'User-Agent': 'Mozilla/5.0',
+    'Authorization': `Bearer ${proxyToken}`,
+    'Referer': `${FRONTEND_URL}/`
+  });
+  try {
+    const tM = performance.now();
+    let mRes = await fetchWithTimeout(url, { headers: authHeaders() }, 6000);
+    console.log(`[${rawId}]   manifests ${q}: HTTP ${mRes.status} in ${Math.round(performance.now() - tM)}ms`);
+
+    if (mRes.status === 401) {
+      proxyToken = await getProxyToken(true);
+      if (proxyToken) mRes = await fetchWithTimeout(url, { headers: authHeaders() }, 6000);
+    }
+    if (!mRes.ok) return null;
+
+    const manifestJson = await mRes.json();
+    const mpdUri = manifestJson?.data?.attributes?.uri;
+    const formats = manifestJson?.data?.attributes?.formats;
+    if (!(mpdUri && /^https?:\/\//i.test(mpdUri))) return null;
+
+    const tMpd = performance.now();
+    const mpdRes = await fetchWithTimeout(mpdUri, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 6000);
+    console.log(`[${rawId}]   mpd ${q}: HTTP ${mpdRes.status} in ${Math.round(performance.now() - tMpd)}ms`);
+    if (!mpdRes.ok) return null;
+
+    const dashInfo = parseDashMpd(await mpdRes.text());
+    if (dashInfo && dashInfo.segmentUrls.length > 0) {
+      return {
+        streamInfo: dashInfo,
+        meta: {
+          audioQuality: q,
+          codec: dashInfo.codec || (Array.isArray(formats) ? formats[0] : '')
+        }
+      };
+    }
+  } catch (e) {
+    console.log(`[${rawId}]   manifest ${q} ERROR: ${String(e?.message || e)}`);
+    debugLog.push({ url, error: String(e?.message || e) });
+  }
+  return null;
+}
+
 // Does the whole pipeline: resolve ID -> manifest -> segments -> remux.
 async function buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debugLog) {
   const t0 = performance.now();
@@ -886,45 +999,12 @@ async function buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debu
     streamInfo = cachedManifest.streamInfo;
     meta = cachedManifest.meta;
   } else {
-    let proxyToken = await getProxyToken(false);
     for (const q of ['LOSSLESS', 'HI_RES_LOSSLESS', 'HI_RES']) {
-      if (!proxyToken) break;
-      const proxyManifestUrl = `${PROXY_HOST}/manifests?id=${encodeURIComponent(tidalId)}&quality=${q}`;
-      const authHeaders = () => ({
-        'User-Agent': 'Mozilla/5.0',
-        'Authorization': `Bearer ${proxyToken}`,
-        'Referer': `${FRONTEND_URL}/`
-      });
-      try {
-        let mRes = await fetchWithTimeout(proxyManifestUrl, { headers: authHeaders() }, 6000);
-
-        if (mRes.status === 401) {
-          proxyToken = await getProxyToken(true);
-          if (proxyToken) {
-            mRes = await fetchWithTimeout(proxyManifestUrl, { headers: authHeaders() }, 6000);
-          }
-        }
-
-        if (!mRes.ok) continue;
-
-        const manifestJson = await mRes.json();
-        const mpdUri = manifestJson?.data?.attributes?.uri;
-        const formats = manifestJson?.data?.attributes?.formats;
-        if (mpdUri && /^https?:\/\//i.test(mpdUri)) {
-          const mpdRes = await fetchWithTimeout(mpdUri, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 6000);
-          if (!mpdRes.ok) continue;
-          const dashInfo = parseDashMpd(await mpdRes.text());
-          if (dashInfo && dashInfo.segmentUrls.length > 0) {
-            meta = {
-              audioQuality: q,
-              codec: dashInfo.codec || (Array.isArray(formats) ? formats[0] : '')
-            };
-            streamInfo = dashInfo;
-            break;
-          }
-        }
-      } catch (e) {
-        debugLog.push({ url: proxyManifestUrl, error: String(e?.message || e) });
+      const r = await hedged(() => fetchManifestForQuality(q, tidalId, rawId, debugLog), MANIFEST_HEDGE_MS);
+      if (r) {
+        streamInfo = r.streamInfo;
+        meta = r.meta;
+        break;
       }
     }
     if (streamInfo) setCachedManifest(tidalId, streamInfo, meta);
@@ -944,12 +1024,19 @@ async function buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debu
     'Referer': `${FRONTEND_URL}/`,
     'Connection': 'keep-alive'
   };
-  const rawCombinedBuffer = await downloadAndCombineDashSegments(streamInfo.segmentUrls, commonHeaders, 16);
-  mark(`segments downloaded (${(rawCombinedBuffer.length / 1048576).toFixed(1)} MB)`);
+  const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const inPath = path.join(os.tmpdir(), `tidal_in_${stamp}.mp4`);
+  let remuxed;
+  try {
+    const bytes = await downloadSegmentsToFile(streamInfo.segmentUrls, commonHeaders, 16, inPath);
+    mark(`segments downloaded (${(bytes / 1048576).toFixed(1)} MB)`);
 
-  // 4. Remux
-  const remuxed = await remuxToSeekableAudio(rawCombinedBuffer, streamInfo.codec || meta.codec);
-  mark('remux done');
+    // 4. Remux
+    remuxed = await remuxFileToSeekableAudio(inPath, streamInfo.codec || meta.codec, stamp);
+    mark('remux done');
+  } finally {
+    fs.promises.unlink(inPath).catch(() => {});
+  }
 
   const contentLength = remuxed.buffer.length;
   const effectiveDuration = durationSec > 0 ? durationSec : (streamInfo.mpdDurationSec || 0);
@@ -996,6 +1083,8 @@ function statusPayload() {
     audioCachedTracks: dashCache.size,
     audioCacheUsedMB: Number((currentCacheBytes / (1024 * 1024)).toFixed(2)),
     activeBuilds: activeDownloads.size,
+    warmQueued: warmQueue.length,
+    warmRunning,
     manifestCachedCount: manifestCache.size,
     tidalIdCachedCount: tidalIdCache.size,
     tidalIdCacheUsedMB: Number((currentTidalIdCacheBytes / (1024 * 1024)).toFixed(4)),
@@ -1039,7 +1128,32 @@ app.get('/search', async (req, res) => {
 
 // BitChord stream endpoint wrapper -> points straight to /play/:id
 // Also WARMS UP the track in the background so /play finds it ready (or in progress).
-const MAX_CONCURRENT_WARMUPS = 3; // protects Render RAM
+// Warm-up queue: prepares the top search results in the background, max 2 at a time (protects Render RAM).
+const WARM_CONCURRENCY = 2;
+const WARM_QUEUE_MAX = 5;
+let warmRunning = 0;
+const warmQueue = [];
+
+function pumpWarmQueue() {
+  while (warmRunning < WARM_CONCURRENCY && warmQueue.length > 0) {
+    const id = warmQueue.shift();
+    if (getCachedDash(id) || activeDownloads.has(id)) continue;
+    warmRunning++;
+    getTrack(id, () => buildTrack(id, 0, '', '', []))
+      .catch(() => {})
+      .finally(() => {
+        warmRunning--;
+        pumpWarmQueue();
+      });
+  }
+}
+
+function enqueueWarm(id) {
+  if (!id || getCachedDash(id) || activeDownloads.has(id) || warmQueue.includes(id)) return;
+  if (warmQueue.length >= WARM_QUEUE_MAX) return;
+  warmQueue.push(id);
+  pumpWarmQueue();
+}
 
 app.get(['/stream/:id', '/stream'], (req, res) => {
   const rawId = String(req.params.id || req.query.id || '').trim();
@@ -1048,9 +1162,9 @@ app.get(['/stream/:id', '/stream'], (req, res) => {
     return res.status(400).json({ error: 'Missing track id' });
   }
 
-  if (!getCachedDash(rawId) && !activeDownloads.has(rawId) && activeDownloads.size < MAX_CONCURRENT_WARMUPS) {
-    getTrack(rawId, () => buildTrack(rawId, 0, '', '', [])).catch(() => {});
-  }
+  // fresh=1 marks the first result of a NEW search: drop still-queued warm-ups of the old search.
+  if (req.query.fresh === '1') warmQueue.length = 0;
+  enqueueWarm(rawId);
 
   const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
   const host = req.headers['x-forwarded-host'] || req.get('host');
@@ -1110,6 +1224,9 @@ app.get('/play/:id', async (req, res) => {
 
     // ---- Normal path: single-flight pipeline ----
     if (!rawId) return res.status(400).json({ error: 'Missing track id' });
+
+    // A real play request has priority: drop warm-ups that have not started yet.
+    if (!getCachedDash(rawId) && !activeDownloads.has(rawId)) warmQueue.length = 0;
 
     const entry = await getTrack(rawId, () =>
       buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debugLog)
