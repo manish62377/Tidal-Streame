@@ -8,7 +8,7 @@ const path = require('path');
 const ytSearch = require('yt-search');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 8080;
 const FRONTEND_URL = 'https://tidal.odskyler.com';
 const PROXY_HOST = 'https://hifi.odskyler.com';
 
