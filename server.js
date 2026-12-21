@@ -114,7 +114,8 @@ const stats = {
   playHit: 0, playWarmHit: 0, playJoin: 0, playMiss: 0,
   buildOk: 0, buildFail: 0, buildTimeout: 0,
   warmStarted: 0, warmSkippedRam: 0,
-  idMemHit: 0, idRemoteHit: 0, idMiss: 0
+  idMemHit: 0, idRemoteHit: 0, idMiss: 0,
+  songLink429: 0
 };
 const buildState = new Map(); // id -> { t0, stage, origin }
 
@@ -129,13 +130,26 @@ function memSnapshot() {
   };
 }
 
-// One line per minute in the Render logs: RAM + cache + builds.
+// Event-loop lag = how long the server was "frozen" (CPU starved). Shows up as slow search / timeouts in the app.
+let lagMaxMs = 0;
+let lastLagMax = 0;
+let lagLast = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  const lag = now - lagLast - 500;
+  lagLast = now;
+  if (lag > lagMaxMs) lagMaxMs = lag;
+}, 500).unref();
+
+// One line per minute in the Render logs: RAM + disk cache + builds + lag.
 setInterval(() => {
   const m = memSnapshot();
+  lastLagMax = lagMaxMs;
+  lagMaxMs = 0;
   console.log(
     `[MEM] rss=${m.rssMB}MB heap=${m.heapUsedMB}MB buffers=${m.arrayBuffersMB}MB ` +
-    `cache=${(currentCacheBytes / 1048576).toFixed(1)}MB tracks=${dashCache.size} ` +
-    `builds=${activeDownloads.size} warmQ=${warmQueue.length}`
+    `disk=${(currentCacheBytes / 1048576).toFixed(1)}MB songs=${uniqueEntries().length} ` +
+    `builds=${activeDownloads.size} warmQ=${warmQueue.length} lag=${lastLagMax}ms`
   );
 }, 60 * 1000).unref();
 
@@ -231,12 +245,12 @@ function isFailedIdCached(key) {
   return true;
 }
 
-function markFailedId(key) {
+function markFailedId(key, ttlMs = FAILED_ID_TTL_MS) {
   if (!key) return;
   if (failedIdCache.size >= MAX_FAILED_IDS) {
     failedIdCache.delete(failedIdCache.keys().next().value);
   }
-  failedIdCache.set(key, Date.now() + FAILED_ID_TTL_MS);
+  failedIdCache.set(key, Date.now() + ttlMs);
 }
 
 // 3. Search Cache (30 min TTL)
@@ -454,7 +468,7 @@ async function searchYouTubeMetadata(query, limit = 25) {
   }
 }
 
-// ---------------- FAST PARALLEL TIDAL ID RESOLVER (TIGHT TIMEOUTS) ----------------
+// ---------------- FAST PARALLEL TIDAL ID RESOLVER (RATE-LIMIT AWARE) ----------------
 
 function extractTidalIdFromHtml(html) {
   if (!html) return null;
@@ -467,51 +481,141 @@ function extractTidalIdFromHtml(html) {
   return null;
 }
 
-async function resolveViaMusicBrainz(title, artist, targetDurationSec, debugLog = null, externalSignal = null) {
-  if (!title) return null;
+// Small priority semaphore: real plays are served before background warm-ups.
+class Gate {
+  constructor(max) {
+    this.max = max;
+    this.active = 0;
+    this.queues = { play: [], warm: [] };
+  }
+  acquire(prio = 'play') {
+    if (this.active < this.max) {
+      this.active++;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => this.queues[prio === 'warm' ? 'warm' : 'play'].push(resolve));
+  }
+  release() {
+    const next = this.queues.play.shift() || this.queues.warm.shift();
+    if (next) next();
+    else this.active--;
+  }
+}
+
+// definitive = "this source really does not know the track" (safe to remember for 2 min);
+// not definitive = timeout / rate limit / server trouble (retry soon).
+function resolveErr(msg, definitive) {
+  const e = new Error(msg);
+  e.definitive = Boolean(definitive);
+  return e;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const BROWSER_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+};
+
+const resolveFailLog = [];
+function noteResolveFail(id, reasons, definitive, light) {
+  const tag = light ? ' (warm)' : '';
+  resolveFailLog.push(
+    `${new Date().toISOString().slice(11, 19)}Z ${id}${tag} — ${reasons}${definitive ? '' : ' [अस्थायी]'}`
+  );
+  if (resolveFailLog.length > 40) resolveFailLog.shift();
+  evt(`[${id}] ID resolve failed${tag}: ${reasons}`);
+}
+
+// song.link allows only ~10 requests/minute. At most 2 at a time, identical lookups are shared,
+// and after an HTTP 429 we stop asking for 20 s instead of burning every track.
+const songLinkGate = new Gate(2);
+const songLinkInflight = new Map();
+let songLinkBlockedUntil = 0;
+
+function songLinkLookup(kind, id, prio) {
+  const key = `${kind}/${id}`;
+  if (songLinkInflight.has(key)) return songLinkInflight.get(key);
+  const p = (async () => {
+    if (Date.now() < songLinkBlockedUntil) throw resolveErr('song.link rate-limited (cooling down)', false);
+    await songLinkGate.acquire(prio);
+    try {
+      if (Date.now() < songLinkBlockedUntil) throw resolveErr('song.link rate-limited (cooling down)', false);
+      const res = await fetchWithTimeout(`https://song.link/${kind}/${encodeURIComponent(id)}`, { headers: BROWSER_HEADERS }, 5000);
+      if (res.status === 429) {
+        songLinkBlockedUntil = Date.now() + 20 * 1000;
+        stats.songLink429++;
+        throw resolveErr('song.link HTTP 429', false);
+      }
+      if (!res.ok) throw resolveErr(`song.link HTTP ${res.status}`, res.status === 404);
+      const tidalId = extractTidalIdFromHtml(await res.text());
+      if (!tidalId) throw resolveErr('song.link has no Tidal link for this track', true);
+      return tidalId;
+    } finally {
+      songLinkGate.release();
+    }
+  })();
+  songLinkInflight.set(key, p);
+  const clear = () => songLinkInflight.delete(key);
+  p.then(clear, clear);
+  return p;
+}
+
+// MusicBrainz allows 1 request/second: one lookup at a time, 1.1 s apart.
+const mbGate = new Gate(1);
+let mbLastAt = 0;
+async function mbThrottle() {
+  const wait = mbLastAt + 1100 - Date.now();
+  if (wait > 0) await sleep(wait);
+  mbLastAt = Date.now();
+}
+
+async function resolveViaMusicBrainz(title, artist, targetDurationSec, signal, prio) {
+  if (!title) throw resolveErr('MusicBrainz: no title', true);
   const mbHeaders = {
     'User-Agent': 'TidalDashBridge/1.0 (https://tidal-streame.onrender.com)',
     'Accept': 'application/json'
   };
-
+  await mbGate.acquire(prio);
   try {
+    if (signal && signal.aborted) throw resolveErr('aborted', false);
     const cleanT = cleanTitle(title);
     const queryParts = [`recording:"${cleanT}"`];
-    if (artist && artist.toLowerCase() !== 'unknown artist') {
-      queryParts.push(`artist:"${artist}"`);
-    }
+    if (artist && artist.toLowerCase() !== 'unknown artist') queryParts.push(`artist:"${artist}"`);
     const mbSearchUrl = `https://musicbrainz.org/ws/2/recording/?query=${encodeURIComponent(queryParts.join(' AND '))}&fmt=json&limit=5`;
-    const res = await fetchWithTimeout(mbSearchUrl, { headers: mbHeaders }, 3500, externalSignal);
-    if (!res.ok) return null;
 
+    await mbThrottle();
+    const res = await fetchWithTimeout(mbSearchUrl, { headers: mbHeaders }, 3500, signal);
+    if (!res.ok) throw resolveErr(`MusicBrainz HTTP ${res.status}`, false);
     const data = await res.json();
     const recordings = data?.recordings || [];
-    if (recordings.length === 0) return null;
+    if (recordings.length === 0) throw resolveErr('MusicBrainz: no recording found', true);
 
     let best = recordings[0];
     if (targetDurationSec > 0) {
-      best = recordings.find(r => r.length && Math.abs((r.length / 1000) - targetDurationSec) <= 6) || recordings[0];
+      best = recordings.find((r) => r.length && Math.abs((r.length / 1000) - targetDurationSec) <= 6) || recordings[0];
     }
-    if (!best?.id) return null;
+    if (!best?.id) throw resolveErr('MusicBrainz: no recording id', true);
 
+    await mbThrottle();
     const mbDetailUrl = `https://musicbrainz.org/ws/2/recording/${encodeURIComponent(best.id)}?inc=url-rels&fmt=json`;
-    const relRes = await fetchWithTimeout(mbDetailUrl, { headers: mbHeaders }, 3500, externalSignal);
-    if (!relRes.ok) return null;
-
+    const relRes = await fetchWithTimeout(mbDetailUrl, { headers: mbHeaders }, 3500, signal);
+    if (!relRes.ok) throw resolveErr(`MusicBrainz HTTP ${relRes.status}`, false);
     const relData = await relRes.json();
     for (const rel of (relData?.relations || [])) {
       const tidalId = extractTidalIdFromHtml(rel?.url?.resource || '');
       if (tidalId) return tidalId;
     }
-  } catch (err) {
-    if (debugLog && err?.name !== 'AbortError') {
-      debugLog.push({ step: 'musicbrainz', error: err?.message || String(err) });
-    }
+    throw resolveErr('MusicBrainz: recording has no Tidal link', true);
+  } finally {
+    mbGate.release();
   }
-  return null;
 }
 
-async function resolveTidalTrackId(title, artist, targetDurationSec, rawId = '', debugLog = null) {
+// opts.light = background warm-up: only the cheap direct route, and a failure is NOT remembered
+// (so a warm-up can never block the real play of the same track).
+async function resolveTidalTrackId(title, artist, targetDurationSec, rawId = '', debugLog = null, opts = {}) {
+  const light = Boolean(opts.light);
+  const prio = opts.prio === 'warm' ? 'warm' : 'play';
   const cleanId = String(rawId || '').trim();
   const cleanT = cleanTitle(title);
 
@@ -531,76 +635,54 @@ async function resolveTidalTrackId(title, artist, targetDurationSec, rawId = '',
     return null;
   }
 
-  const browserHeaders = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-  };
-
   const groupController = new AbortController();
   const signal = groupController.signal;
   const tasks = [];
   const isItunesId = cleanId.startsWith('it_');
-
-  // Worker 0: Direct Song.link via iTunes ID (fastest)
-  if (isItunesId) {
-    const itunesTrackId = cleanId.replace(/^it_/, '').trim();
-    tasks.push((async () => {
-      const sRes = await fetchWithTimeout(`https://song.link/i/${encodeURIComponent(itunesTrackId)}`, { headers: browserHeaders }, 4500, signal);
-      const html = await sRes.text();
-      const tidalId = sRes.ok ? extractTidalIdFromHtml(html) : null;
-      if (!tidalId) throw new Error('Direct Apple song.link missed');
-      return tidalId;
-    })());
-  }
-
-  // Worker 1: Direct Song.link via YouTube ID
+  const itunesTrackId = isItunesId ? cleanId.replace(/^it_/, '').trim() : '';
   const cleanYtId = cleanId.replace(/^yt_/, '').trim();
-  if (cleanYtId && !isItunesId && cleanYtId.length >= 6) {
-    tasks.push((async () => {
-      const res = await fetchWithTimeout(`https://song.link/y/${encodeURIComponent(cleanYtId)}`, { headers: browserHeaders }, 4500, signal);
-      const html = await res.text();
-      const tidalId = res.ok ? extractTidalIdFromHtml(html) : null;
-      if (!tidalId) throw new Error('YT song.link missed');
-      return tidalId;
-    })());
-  }
 
-  // Worker 2: iTunes Search (filtered against covers) -> Song.link Apple ID
-  // Skipped for it_ IDs: Worker 0 already asks Song.link for the exact same track.
-  const cleanQ = `${artist || ''} ${cleanT || ''}`.trim();
-  if (cleanQ && !isItunesId) {
-    tasks.push((async () => {
-      const iRes = await fetchWithTimeout(`https://itunes.apple.com/search?term=${encodeURIComponent(cleanQ)}&entity=song&limit=6`, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 3500, signal);
-      if (!iRes.ok) throw new Error('iTunes search failed');
-      const iData = await iRes.json();
-      const tracks = (iData?.results || []).filter(t => !isBlockedRelease(t.trackName, t.artistName, t.collectionName || '', cleanQ));
-      if (tracks.length === 0) throw new Error('iTunes returned no original tracks');
+  // Direct routes (cheap and exact)
+  if (isItunesId && itunesTrackId) tasks.push(songLinkLookup('i', itunesTrackId, prio));
+  if (!isItunesId && cleanYtId && cleanYtId.length >= 6) tasks.push(songLinkLookup('y', cleanYtId, prio));
 
-      let best = tracks[0];
-      if (targetDurationSec > 0) {
-        best = tracks.find(t => Math.abs((t.trackTimeMillis || 0) / 1000 - targetDurationSec) <= 5) || tracks[0];
-      }
-      if (!best?.trackId) throw new Error('No Apple trackId');
+  if (!light) {
+    // iTunes search (filtered against covers) -> up to 2 candidate Apple IDs -> song.link.
+    // Finds an alternative edition of the same song when this exact Apple ID has no Tidal link.
+    const cleanQ = `${artist || ''} ${cleanT || ''}`.trim();
+    if (cleanQ) {
+      tasks.push((async () => {
+        const iRes = await fetchWithTimeout(`https://itunes.apple.com/search?term=${encodeURIComponent(cleanQ)}&entity=song&limit=6`, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 3500, signal);
+        if (!iRes.ok) throw resolveErr(`iTunes HTTP ${iRes.status}`, false);
+        const iData = await iRes.json();
+        const tracks = (iData?.results || []).filter((t) => t?.trackId && !isBlockedRelease(t.trackName, t.artistName, t.collectionName || '', cleanQ));
+        if (tracks.length === 0) throw resolveErr('iTunes: no original tracks found', true);
 
-      const sRes = await fetchWithTimeout(`https://song.link/i/${encodeURIComponent(best.trackId)}`, { headers: browserHeaders }, 4500, signal);
-      const html = await sRes.text();
-      const tidalId = sRes.ok ? extractTidalIdFromHtml(html) : null;
-      if (!tidalId) throw new Error('iTunes->song.link missed');
-      return tidalId;
-    })());
-  }
+        let best = tracks[0];
+        if (targetDurationSec > 0) {
+          best = tracks.find((t) => Math.abs((t.trackTimeMillis || 0) / 1000 - targetDurationSec) <= 5) || tracks[0];
+        }
+        const ids = [...new Set([String(best.trackId), String(tracks[0].trackId)])].slice(0, 2);
+        let lastErr = null;
+        for (const aid of ids) {
+          if (signal.aborted) throw resolveErr('aborted', false);
+          try {
+            return await songLinkLookup('i', aid, prio);
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+        throw lastErr || resolveErr('iTunes->song.link missed', true);
+      })());
+    }
 
-  // Worker 3: MusicBrainz API
-  if (cleanT) {
-    tasks.push((async () => {
-      const mbTidalId = await resolveViaMusicBrainz(cleanT, artist, targetDurationSec, debugLog, signal);
-      if (!mbTidalId) throw new Error('MusicBrainz missed');
-      return mbTidalId;
-    })());
+    // MusicBrainz (slow and rate-limited; last resort)
+    if (cleanT) tasks.push(resolveViaMusicBrainz(cleanT, artist, targetDurationSec, signal, prio));
   }
 
   if (tasks.length === 0) {
-    markFailedId(cleanId);
+    noteResolveFail(cleanId, 'no resolver applicable', true, light);
+    if (!light) markFailedId(cleanId, 10 * 1000);
     return null;
   }
 
@@ -612,9 +694,13 @@ async function resolveTidalTrackId(title, artist, targetDurationSec, rawId = '',
       persistSetId(cleanId, winningTidalId);
     }
     return winningTidalId;
-  } catch (_) {
+  } catch (e) {
     groupController.abort();
-    markFailedId(cleanId);
+    const errs = Array.isArray(e?.errors) ? e.errors : [e];
+    const reasons = errs.map((x) => (x && x.message) || String(x)).join(' | ');
+    const allDefinitive = errs.length > 0 && errs.every((x) => x && x.definitive === true);
+    noteResolveFail(cleanId, reasons, allDefinitive, light);
+    if (!light) markFailedId(cleanId, allDefinitive ? FAILED_ID_TTL_MS : 10 * 1000);
     return null;
   }
 }
@@ -663,57 +749,91 @@ async function getProxyToken(forceRefresh = false) {
   return pendingProxyTokenPromise;
 }
 
-// ---------------- AUDIO CACHE & UTILS ----------------
+// ---------------- AUDIO CACHE (ON DISK, NOT IN RAM) & UTILS ----------------
 
-const dashCache = new Map();
-const activeDownloads = new Map(); // key -> in-flight Promise (single-flight)
-const MAX_CACHE_BYTES = 150 * 1024 * 1024;
-const CACHE_TTL_MS = 10 * 60 * 1000;
-let currentCacheBytes = 0;
+const dashCache = new Map();        // key -> stored entry (alias keys share ONE object)
+const activeDownloads = new Map();  // key -> in-flight Promise (single-flight)
+const CACHE_DIR = process.env.CACHE_DIR || path.join(os.tmpdir(), 'tidal-cache');
+const MAX_CACHE_BYTES = Number(process.env.CACHE_MAX_MB || 500) * 1024 * 1024;
+const PLAY_TTL_MS = Number(process.env.PLAY_TTL_MIN || 4) * 60 * 1000;  // after the track was used: sliding
+const WARM_TTL_MS = Number(process.env.WARM_TTL_MIN || 8) * 60 * 1000;  // prepared but not played yet
+let currentCacheBytes = 0;          // every file is counted once
+
+// Start clean: files from a previous run are useless.
+try { fs.rmSync(CACHE_DIR, { recursive: true, force: true }); } catch (_) {}
+try { fs.mkdirSync(CACHE_DIR, { recursive: true }); } catch (e) { console.error('[CACHE] cannot create dir:', e?.message || e); }
+
+function uniqueEntries() {
+  return [...new Set(dashCache.values())];
+}
+
+function dropEntry(entry) {
+  if (!entry || entry.dropped) return;
+  entry.dropped = true;
+  for (const k of entry.keys) if (dashCache.get(k) === entry) dashCache.delete(k);
+  currentCacheBytes -= entry.contentLength;
+  // Delete the file a little later so a request that is just about to open it cannot hit a missing file.
+  setTimeout(() => fs.promises.unlink(entry.filePath).catch(() => {}), 20 * 1000).unref();
+}
 
 function cleanupExpiredCache() {
   const now = Date.now();
-  for (const [key, entry] of dashCache.entries()) {
-    if (now > entry.expiresAt) {
-      currentCacheBytes -= entry.contentLength;
-      dashCache.delete(key);
+  for (const entry of uniqueEntries()) {
+    if (now > entry.expiresAt && entry.active === 0) dropEntry(entry);
+  }
+}
+
+// Look without extending its life (used by warm-up checks).
+function peekCachedDash(id) {
+  const e = dashCache.get(id);
+  if (!e || e.dropped) return null;
+  if (Date.now() > e.expiresAt && e.active === 0) return null;
+  return e;
+}
+
+// A track that is being used stays alive: expiry only moves forward, and it becomes "most recent".
+function touchEntry(entry) {
+  entry.expiresAt = Math.max(entry.expiresAt, Date.now() + PLAY_TTL_MS);
+  for (const k of entry.keys) {
+    if (dashCache.get(k) === entry) {
+      dashCache.delete(k);
+      dashCache.set(k, entry);
     }
   }
 }
 
 function getCachedDash(id) {
-  cleanupExpiredCache();
   const entry = dashCache.get(id);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
-    currentCacheBytes -= entry.contentLength;
-    dashCache.delete(id);
+  if (!entry || entry.dropped) return null;
+  if (Date.now() > entry.expiresAt && entry.active === 0) {
+    dropEntry(entry);
     return null;
   }
-  // Sliding TTL + LRU touch: a track that is being played/seeked must never be evicted by warm-ups.
-  entry.expiresAt = Date.now() + CACHE_TTL_MS;
-  dashCache.delete(id);
-  dashCache.set(id, entry);
+  touchEntry(entry);
   return entry;
 }
 
-function setCachedDash(id, entry) {
+// keys = every id this track can be asked by (title-ID and Tidal-ID); they share one file.
+function setCachedDash(keys, entry) {
+  const uniq = [...new Set((Array.isArray(keys) ? keys : [keys]).filter(Boolean))];
   cleanupExpiredCache();
-  if (entry.contentLength > MAX_CACHE_BYTES) return;
-  if (dashCache.has(id)) {
-    currentCacheBytes -= dashCache.get(id).contentLength;
-    dashCache.delete(id);
+  for (const k of uniq) {
+    const old = dashCache.get(k);
+    if (old) dropEntry(old);
   }
-  while (currentCacheBytes + entry.contentLength > MAX_CACHE_BYTES && dashCache.size > 0) {
-    const oldestKey = dashCache.keys().next().value;
-    currentCacheBytes -= dashCache.get(oldestKey).contentLength;
-    dashCache.delete(oldestKey);
+  while (currentCacheBytes + entry.contentLength > MAX_CACHE_BYTES) {
+    const victim = uniqueEntries().find((e) => e.active === 0);
+    if (!victim) break;
+    dropEntry(victim);
   }
-  dashCache.set(id, { ...entry, expiresAt: Date.now() + CACHE_TTL_MS });
-  currentCacheBytes += entry.contentLength;
+  const ttl = entry.origin === 'warm' ? WARM_TTL_MS : PLAY_TTL_MS;
+  const stored = { ...entry, keys: uniq, active: 0, dropped: false, expiresAt: Date.now() + ttl };
+  for (const k of uniq) dashCache.set(k, stored);
+  currentCacheBytes += stored.contentLength;
+  return stored;
 }
 
-setInterval(cleanupExpiredCache, 60 * 1000).unref();
+setInterval(cleanupExpiredCache, 30 * 1000).unref();
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 10000, externalSignal = null) {
   const controller = new AbortController();
@@ -833,6 +953,7 @@ function parseDashMpd(xml) {
 function runFfmpeg(args) {
   return new Promise((resolve, reject) => {
     const proc = spawn(FFMPEG_PATH, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    try { os.setPriority(proc.pid, 10); } catch (_) {} // keep the server responsive while ffmpeg runs
     let stderr = '';
     // Watchdog: a hung ffmpeg must never block a track (and a build slot) forever.
     const killer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch (_) {} }, 40 * 1000);
@@ -848,34 +969,38 @@ function runFfmpeg(args) {
 
 async function remuxFileToSeekableAudio(inPath, codec, stamp) {
   const flac = isFlacCodec(codec);
-  const outExt = flac ? 'flac' : 'm4a';
-  const outPath = path.join(os.tmpdir(), `tidal_out_${stamp}.${outExt}`);
   const base = ['-nostdin', '-loglevel', 'error', '-y', '-i', inPath, '-vn', '-c:a', 'copy'];
+  const outFor = (ext) => path.join(CACHE_DIR, `${stamp}.${ext}`);
+  const sizeOf = async (f) => {
+    try { return (await fs.promises.stat(f)).size; } catch (_) { return 0; }
+  };
 
   try {
     if (flac) {
-      await runFfmpeg([...base, outPath]);
-      const outBuffer = await fs.promises.readFile(outPath);
-      if (outBuffer.length > 0) {
-        return { buffer: outBuffer, format: 'FLAC', mimeType: 'audio/flac', ext: 'flac' };
-      }
+      const out = outFor('flac');
+      await runFfmpeg([...base, out]);
+      const size = await sizeOf(out);
+      if (size > 0) return { filePath: out, size, format: 'FLAC', mimeType: 'audio/flac', ext: 'flac' };
+      fs.promises.unlink(out).catch(() => {});
     }
-    await runFfmpeg([...base, '-movflags', '+faststart', outPath]);
-    const outBuffer = await fs.promises.readFile(outPath);
-    if (outBuffer.length > 0) {
-      return { buffer: outBuffer, format: 'M4A', mimeType: 'audio/mp4', ext: 'm4a' };
-    }
+    const out = outFor('m4a');
+    await runFfmpeg([...base, '-movflags', '+faststart', out]);
+    const size = await sizeOf(out);
+    if (size > 0) return { filePath: out, size, format: 'M4A', mimeType: 'audio/mp4', ext: 'm4a' };
     throw new Error('empty ffmpeg output');
   } catch (_) {
-    const raw = await fs.promises.readFile(inPath);
+    // ffmpeg failed: keep the raw file as it is (same behaviour as before)
+    await Promise.all([outFor('flac'), outFor('m4a')].map((f) => fs.promises.unlink(f).catch(() => {})));
+    const ext = flac ? 'flac' : 'm4a';
+    const raw = path.join(CACHE_DIR, `${stamp}_raw.${ext}`);
+    await fs.promises.rename(inPath, raw);
     return {
-      buffer: raw,
+      filePath: raw,
+      size: await sizeOf(raw),
       format: flac ? 'FLAC' : 'M4A',
       mimeType: flac ? 'audio/flac' : 'audio/mp4',
-      ext: flac ? 'flac' : 'm4a'
+      ext
     };
-  } finally {
-    fs.promises.unlink(outPath).catch(() => {});
   }
 }
 
@@ -933,8 +1058,8 @@ async function downloadSegmentsToFile(urls, headers, concurrency, filePath) {
   }
 }
 
-function serveBufferWithRange(req, res, entry, trackId = 'track') {
-  const { buffer, contentLength, audioQuality, bitrateKbps, format, mimeType, ext } = entry;
+function serveFileWithRange(req, res, entry, trackId = 'track') {
+  const { filePath, contentLength, audioQuality, bitrateKbps, format, mimeType, ext } = entry;
   const safeId = String(trackId || 'track').replace(/[^a-zA-Z0-9_-]/g, '');
 
   res.set('Content-Type', mimeType || 'audio/mp4');
@@ -945,32 +1070,61 @@ function serveBufferWithRange(req, res, entry, trackId = 'track') {
   res.set('X-Audio-Format', format || 'M4A');
   if (audioQuality) res.set('X-Audio-Quality', String(audioQuality));
   if (bitrateKbps > 0) res.set('X-Audio-Bitrate-Kbps', String(bitrateKbps));
-  res.set('X-Stream-Mode', `DASH-Remuxed-${format || 'M4A'}-Fast`);
+  res.set('X-Stream-Mode', `DASH-Remuxed-${format || 'M4A'}-Disk`);
+
+  let start = 0;
+  let end = contentLength - 1;
+  let status = 200;
 
   const rangeHeader = req.headers.range;
-  if (rangeHeader) {
-    const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
-    if (match) {
-      let start = match[1] ? parseInt(match[1], 10) : 0;
-      let end = match[2] ? parseInt(match[2], 10) : contentLength - 1;
-      if (isNaN(start)) start = 0;
-      if (isNaN(end) || end >= contentLength) end = contentLength - 1;
-      if (start >= contentLength || start > end) {
-        res.status(416);
-        res.set('Content-Range', `bytes */${contentLength}`);
-        return res.end();
-      }
-      const chunk = buffer.subarray(start, end + 1);
-      res.status(206);
-      res.set('Content-Range', `bytes ${start}-${end}/${contentLength}`);
-      res.set('Content-Length', String(chunk.length));
-      return res.end(chunk);
+  const match = rangeHeader ? rangeHeader.match(/bytes=(\d*)-(\d*)/) : null;
+  if (match) {
+    if (match[1] === '' && match[2] !== '') {
+      // suffix range: the last N bytes
+      start = Math.max(0, contentLength - parseInt(match[2], 10));
+    } else {
+      start = match[1] ? parseInt(match[1], 10) : 0;
+      if (match[2]) end = parseInt(match[2], 10);
     }
+    if (isNaN(start)) start = 0;
+    if (isNaN(end) || end >= contentLength) end = contentLength - 1;
+    if (start >= contentLength || start > end) {
+      res.status(416);
+      res.set('Content-Range', `bytes */${contentLength}`);
+      return res.end();
+    }
+    status = 206;
+    res.set('Content-Range', `bytes ${start}-${end}/${contentLength}`);
   }
 
-  res.status(200);
-  res.set('Content-Length', String(contentLength));
-  return res.end(buffer);
+  res.status(status);
+  res.set('Content-Length', String(end - start + 1));
+
+  // While a response is streaming, the file must not be evicted.
+  entry.active++;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    entry.active--;
+    if (!entry.dropped) touchEntry(entry);
+  };
+  const stream = fs.createReadStream(filePath, { start, end });
+  stream.on('error', (err) => {
+    release();
+    console.error('[SERVE] read error:', err?.message || err);
+    if (!res.headersSent) {
+      res.removeHeader('Content-Length');
+      res.status(500).end();
+    } else {
+      res.destroy();
+    }
+  });
+  res.on('close', () => {
+    release();
+    stream.destroy();
+  });
+  stream.pipe(res);
 }
 
 // ---------------- SINGLE-FLIGHT TRACK BUILDER ----------------
@@ -1018,7 +1172,9 @@ function markManifestFailed(id) {
 }
 
 // Fetches + parses the DASH manifest for ONE quality tier. Returns { streamInfo, meta } or null.
-async function fetchManifestForQuality(q, tidalId, rawId, debugLog) {
+const manifestGate = new Gate(3); // at most 3 manifest calls at once; real plays first
+
+async function fetchManifestForQuality(q, tidalId, rawId, debugLog, prio = 'play') {
   let proxyToken = await getProxyToken(false);
   if (!proxyToken) return null;
   const url = `${PROXY_HOST}/manifests?id=${encodeURIComponent(tidalId)}&quality=${q}`;
@@ -1028,13 +1184,19 @@ async function fetchManifestForQuality(q, tidalId, rawId, debugLog) {
     'Referer': `${FRONTEND_URL}/`
   });
   try {
-    const tM = performance.now();
-    let mRes = await fetchWithTimeout(url, { headers: authHeaders() }, MANIFEST_TIMEOUT_MS);
-    evt(`[${rawId}]   manifests ${q}: HTTP ${mRes.status} in ${Math.round(performance.now() - tM)}ms`);
+    let mRes;
+    await manifestGate.acquire(prio);
+    try {
+      const tM = performance.now();
+      mRes = await fetchWithTimeout(url, { headers: authHeaders() }, MANIFEST_TIMEOUT_MS);
+      evt(`[${rawId}]   manifests ${q}: HTTP ${mRes.status} in ${Math.round(performance.now() - tM)}ms`);
 
-    if (mRes.status === 401) {
-      proxyToken = await getProxyToken(true);
-      if (proxyToken) mRes = await fetchWithTimeout(url, { headers: authHeaders() }, MANIFEST_TIMEOUT_MS);
+      if (mRes.status === 401) {
+        proxyToken = await getProxyToken(true);
+        if (proxyToken) mRes = await fetchWithTimeout(url, { headers: authHeaders() }, MANIFEST_TIMEOUT_MS);
+      }
+    } finally {
+      manifestGate.release();
     }
     if (!mRes.ok) {
       if (mRes.status >= 500) noteQuality(q, false); // upstream trouble; a 4xx just means this tier does not exist
@@ -1074,7 +1236,7 @@ async function fetchManifestForQuality(q, tidalId, rawId, debugLog) {
 // Asks the given quality tiers IN PARALLEL (different tiers, never the same one twice). The list order is the preference.
 // A less-preferred success is taken at once if every better tier already failed; otherwise we wait at most
 // QUALITY_GRACE_MS for the better one.
-function raceQualities(qs, tidalId, rawId, debugLog) {
+function raceQualities(qs, tidalId, rawId, debugLog, prio = 'play') {
   return new Promise((resolve) => {
     const results = {};
     let finished = false;
@@ -1101,22 +1263,22 @@ function raceQualities(qs, tidalId, rawId, debugLog) {
       finish(null); // everything failed
     };
     qs.forEach((q) => {
-      fetchManifestForQuality(q, tidalId, rawId, debugLog)
+      fetchManifestForQuality(q, tidalId, rawId, debugLog, prio)
         .catch(() => null)
         .then((r) => { results[q] = r || null; evaluate(); });
     });
   });
 }
 
-async function fetchManifestSmart(tidalId, rawId, debugLog) {
+async function fetchManifestSmart(tidalId, rawId, debugLog, prio = 'play') {
   const healthy = QUALITY_ORDER.filter((q) => !qualityLooksBroken(q));
   const broken = QUALITY_ORDER.filter((q) => qualityLooksBroken(q));
   const order = [...healthy, ...broken];
   // Ask the two best tiers together only while LOSSLESS is healthy; otherwise one tier at a time.
   const firstSize = order[0] === 'LOSSLESS' && order.length > 1 ? 2 : 1;
-  let r = await raceQualities(order.slice(0, firstSize), tidalId, rawId, debugLog);
+  let r = await raceQualities(order.slice(0, firstSize), tidalId, rawId, debugLog, prio);
   for (let i = firstSize; !r && i < order.length; i++) {
-    r = await raceQualities([order[i]], tidalId, rawId, debugLog);
+    r = await raceQualities([order[i]], tidalId, rawId, debugLog, prio);
   }
   return r;
 }
@@ -1143,7 +1305,10 @@ async function buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debu
     if (!durationSec && cachedMeta?.durationSec) durationSec = cachedMeta.durationSec;
 
     if (searchTitle || searchArtist || rawId) {
-      tidalId = await resolveTidalTrackId(searchTitle, searchArtist, durationSec, rawId, debugLog);
+      tidalId = await resolveTidalTrackId(searchTitle, searchArtist, durationSec, rawId, debugLog, {
+        light: origin === 'warm',
+        prio: origin === 'warm' ? 'warm' : 'play'
+      });
     }
     if (!tidalId) {
       throw httpError(404, 'Track not found on Tidal', {
@@ -1165,7 +1330,7 @@ async function buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debu
     if (isManifestFailed(tidalId)) {
       throw httpError(404, 'Stream unavailable', { error: 'Upstream failed a moment ago, retry shortly', id: tidalId });
     }
-    const found = await fetchManifestSmart(tidalId, rawId, debugLog);
+    const found = await fetchManifestSmart(tidalId, rawId, debugLog, origin === 'warm' ? 'warm' : 'play');
     if (found) {
       streamInfo = found.streamInfo;
       meta = found.meta;
@@ -1190,23 +1355,23 @@ async function buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debu
     'Connection': 'keep-alive'
   };
   const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const inPath = path.join(os.tmpdir(), `tidal_in_${stamp}.mp4`);
+  const inPath = path.join(CACHE_DIR, `in_${stamp}.mp4`);
   let remuxed;
   try {
-    const bytes = await downloadSegmentsToFile(streamInfo.segmentUrls, commonHeaders, 16, inPath);
+    const bytes = await downloadSegmentsToFile(streamInfo.segmentUrls, commonHeaders, 10, inPath);
     mark(`segments downloaded (${(bytes / 1048576).toFixed(1)} MB)`);
 
-    // 4. Remux
+    // 4. Remux (file -> file, nothing is held in RAM)
     remuxed = await remuxFileToSeekableAudio(inPath, streamInfo.codec || meta.codec, stamp);
     mark('remux done');
   } finally {
     fs.promises.unlink(inPath).catch(() => {});
   }
 
-  const contentLength = remuxed.buffer.length;
+  const contentLength = remuxed.size;
   const effectiveDuration = durationSec > 0 ? durationSec : (streamInfo.mpdDurationSec || 0);
   const cacheEntry = {
-    buffer: remuxed.buffer,
+    filePath: remuxed.filePath,
     contentLength,
     mimeType: remuxed.mimeType,
     format: remuxed.format,
@@ -1215,9 +1380,7 @@ async function buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debu
     audioQuality: meta?.audioQuality || '',
     bitrateKbps: calculateRealBitrateKbps(meta, contentLength, effectiveDuration)
   };
-  if (rawId) setCachedDash(rawId, cacheEntry);
-  if (tidalId && tidalId !== rawId) setCachedDash(tidalId, cacheEntry);
-  return cacheEntry;
+  return setCachedDash([rawId, tidalId], cacheEntry);
 }
 
 // Single-flight: cache hit -> instant; already running -> share it; else start it.
@@ -1277,7 +1440,7 @@ function statusPayload() {
     coverFilter: 'strict (title + artist + album)',
     failedIdTtlMinutes: 2,
     proxyManifestTokenReady: Boolean(activeProxyToken),
-    audioCachedTracks: dashCache.size,
+    audioCachedTracks: uniqueEntries().length,
     audioCacheUsedMB: Number((currentCacheBytes / (1024 * 1024)).toFixed(2)),
     activeBuilds: activeDownloads.size,
     warmQueued: warmQueue.length,
@@ -1296,14 +1459,15 @@ app.get('/', (req, res) => {
 });
 
 app.get('/status', (req, res) => res.json(statusPayload()));
+app.get('/ping', (req, res) => res.send('ok'));
 
 function debugData() {
   cleanupExpiredCache();
   const now = Date.now();
   const tracks = [];
-  for (const [id, e] of dashCache.entries()) {
+  for (const e of uniqueEntries()) {
     tracks.push({
-      id,
+      id: e.keys.join(' / '),
       mb: Number((e.contentLength / 1048576).toFixed(1)),
       format: e.format || '-',
       quality: e.audioQuality || '-',
@@ -1322,9 +1486,12 @@ function debugData() {
       tracks,
       usedMB: Number((currentCacheBytes / 1048576).toFixed(1)),
       maxMB: Number((MAX_CACHE_BYTES / 1048576).toFixed(0)),
-      ttlMinutes: CACHE_TTL_MS / 60000
+      playTtlMinutes: PLAY_TTL_MS / 60000,
+      warmTtlMinutes: WARM_TTL_MS / 60000
     },
     building,
+    lagMs: Math.max(lastLagMax, lagMaxMs),
+    resolveFails: resolveFailLog.slice(-15).reverse(),
     manifestHealth: QUALITY_ORDER.map((q) => ({
       q,
       ok: recentQuality(q).filter((x) => x.ok).length,
@@ -1381,15 +1548,17 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:11px;background:#1a1a1a;
 <h2>RAM</h2>
 <div class="bar"><div style="width:${pct}%;background:${color}"></div></div>
 <div>${d.mem.rssMB} MB / ${d.mem.limitMB} MB (${pct}%) · heap ${d.mem.heapUsedMB} MB · buffers ${d.mem.arrayBuffersMB} MB</div>
-<div class="note">80% के ऊपर जाने पर नई तैयारी (warm-up) अपने-आप रुक जाती है। ffmpeg की RAM इसमें नहीं गिनी गई।</div>
+<div class="note">अब गाने RAM में नहीं, डिस्क पर रखे जाते हैं, इसलिए यह आँकड़ा छोटा रहना चाहिए। 80% के ऊपर जाने पर नई तैयारी (warm-up) अपने-आप रुक जाती है।</div>
+<div>सर्वर की सुस्ती (पिछले मिनट का सबसे बड़ा ठहराव): <b>${d.lagMs} ms</b></div>
+<div class="note">500 ms से ऊपर बार-बार दिखे तो CPU भरा है और ऐप को जवाब देर से मिलेगा।</div>
 
 <h2>सर्वर कब चालू हुआ</h2>
 <div>${upMin} मिनट पहले (${esc(d.bootAt)}). अगर यह संख्या छोटी है तो सर्वर अभी-अभी restart हुआ है।</div>
 
-<h2>कैश में तैयार गाने (अस्थायी)</h2>
-<div>${d.cache.usedMB} MB / ${d.cache.maxMB} MB · हर गाना आखिरी इस्तेमाल के ${d.cache.ttlMinutes} मिनट बाद अपने-आप हट जाता है, restart/deploy पर सब मिट जाता है</div>
+<h2>तैयार गाने (डिस्क पर, अस्थायी)</h2>
+<div>${d.cache.usedMB} MB / ${d.cache.maxMB} MB (डिस्क) · बिना चले तैयार गाना ${d.cache.warmTtlMinutes} मिनट, चलाया गया गाना आखिरी इस्तेमाल के ${d.cache.playTtlMinutes} मिनट बाद हट जाता है · restart/deploy पर सब मिट जाता है</div>
 ${table(d.cache.tracks, ['id', 'mb', 'format', 'quality', 'origin', 'ttlSec'], ['ID', 'MB', 'फ़ॉर्मेट', 'क्वालिटी', 'कैसे बना', 'बचे सेकंड'])}
-<div class="note">एक गाना दो ID से दिख सकता है (title-ID और Tidal-ID), पर RAM में एक ही बार रहता है।</div>
+<div class="note">एक गाना दो ID से जुड़ा हो सकता है (title-ID / Tidal-ID); फ़ाइल एक ही बार रखी और गिनी जाती है।</div>
 
 <h2>अभी बन रहे</h2>
 ${table(d.building, ['id', 'origin', 'stage', 'sec'], ['ID', 'कौन', 'स्टेज', 'सेकंड'])}
@@ -1400,7 +1569,11 @@ ${table(d.building, ['id', 'origin', 'stage', 'sec'], ['ID', 'कौन', 'स�
 <div>build: सफल ${st.buildOk} · फेल ${st.buildFail} · अटके (timeout) ${st.buildTimeout}</div>
 <div>warm शुरू ${st.warmStarted} · RAM ज़्यादा होने से रुके ${st.warmSkippedRam}</div>
 <div>ID सेव: मेमोरी में मिला ${st.idMemHit} · स्थायी स्टोर से मिला ${st.idRemoteHit} · नहीं मिला ${st.idMiss}</div>
+<div>song.link ने रोका (HTTP 429): ${st.songLink429}</div>
 <div>ID कैश: ${d.idCache.entries} एंट्री (${d.idCache.usedMB} MB) · स्थायी सेव: <b>${d.idCache.persistent ? 'चालू' : 'बंद (restart पर मिट जाएगा)'}</b></div>
+
+<h2>ID-मैपिंग विफलताएँ (कारण सहित)</h2>
+<pre>${esc(d.resolveFails.join('\n') || '—')}</pre>
 
 <h2>Manifest (upstream) की सेहत — पिछले 10 मिनट</h2>
 ${table(d.manifestHealth, ['q', 'ok', 'fail', 'state'], ['क्वालिटी', 'सफल', 'फेल', 'हालत'])}
@@ -1433,7 +1606,9 @@ app.get('/search', async (req, res) => {
   }
 
   try {
+    const tS = Date.now();
     const list = await searchYouTubeMetadata(q, 25);
+    evt(`[SEARCH] "${q.slice(0, 40)}" ${Date.now() - tS}ms n=${list.length}`);
     if (debug) {
       return res.json({ source: list[0]?.source || 'none', count: list.length, sample: list[0] });
     }
@@ -1451,8 +1626,8 @@ app.get('/search', async (req, res) => {
 // BitChord stream endpoint wrapper -> points straight to /play/:id
 // Also WARMS UP the track in the background so /play finds it ready (or in progress).
 // Warm-up queue: prepares likely-next tracks in the background.
-// Max 2 at a time, and none start while a real user-requested build is running (tiny CPU on Render free).
-const WARM_CONCURRENCY = 2;
+// Max 1 at a time, and none start while a real user-requested build is running (tiny CPU on Render free).
+const WARM_CONCURRENCY = 1;
 const WARM_QUEUE_MAX = 6;
 const WARM_RAM_FRACTION = 0.8;
 let warmRunning = 0;
@@ -1468,7 +1643,7 @@ function pumpWarmQueue() {
       return;
     }
     const id = warmQueue.shift();
-    if (getCachedDash(id) || activeDownloads.has(id)) continue;
+    if (peekCachedDash(id) || activeDownloads.has(id)) continue;
     warmRunning++;
     stats.warmStarted++;
     evt(`[WARM] start ${id}`);
@@ -1482,7 +1657,7 @@ function pumpWarmQueue() {
 }
 
 function enqueueWarm(id, src = 'search') {
-  if (!id || getCachedDash(id) || activeDownloads.has(id) || warmQueue.includes(id)) return;
+  if (!id || peekCachedDash(id) || activeDownloads.has(id) || warmQueue.includes(id)) return;
   if (warmQueue.length >= WARM_QUEUE_MAX) return;
   warmQueue.push(id);
   evt(`[WARM] queued ${id} (${src})`);
@@ -1581,7 +1756,7 @@ app.get('/play/:id', async (req, res) => {
     const entry = await getTrack(rawId, () =>
       buildTrack(rawId, durationSecQuery, titleQuery, artistQuery, debugLog)
     );
-    return serveBufferWithRange(req, res, entry, rawId);
+    return serveFileWithRange(req, res, entry, rawId);
   } catch (err) {
     if (err?.status) {
       return res.status(err.status).json(
